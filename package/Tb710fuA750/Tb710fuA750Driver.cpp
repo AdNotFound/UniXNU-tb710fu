@@ -1854,7 +1854,7 @@ void dcvsWorker(void *, wait_result_t)
 
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
-    unsigned ceiling = 4u, level = 1u;
+    unsigned ceiling = 4u, level = 1u, ewmaPct = 0u;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
     uint64_t downshiftNs = 0, tempAgeNs = 0;
     bool tempValid = true;
@@ -1947,8 +1947,13 @@ void dcvsWorker(void *, wait_result_t)
                                              highRateAgeNs <= timing.highRateNs);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
+        // 4-sample (~24 ms, ~2-frame) EWMA prevents 6 ms single-tick aliasing from
+        // pinning GPU at 903 MHz during CPU-bound 13-30% GPU loads, freeing ~2 W of
+        // shared die thermal headroom for CPU while preserving >=90% instant jumps.
+        ewmaPct = ok ? ((ewmaPct * 3u + pct + 2u) / 4u) : 0u;
+        const unsigned effPct = (pct >= 90u) ? pct : ewmaPct;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
-        const bool activeRender = (pct >= 5u) || (fenceAgeNs <= 150000000ull);
+        const bool activeRender = (pct >= 5u) || (ewmaPct >= 5u) || (fenceAgeNs <= 150000000ull);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
@@ -1958,37 +1963,38 @@ void dcvsWorker(void *, wait_result_t)
                                      : ((screenOn && extended && ok && fenceAgeNs <= timing.fenceNs) ? 4u : timing.idleFloor);
         idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
                           ? 6u
-                          : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= timing.idlePollNs)
+                          : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && effPct < 3u && fenceAgeNs >= timing.idlePollNs)
                                  ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
                                  : ((stockDvfs == 1u) ? 16u : 32u));
-        const unsigned activeFloor = (pct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
-        // Downshift only when the next OPP should stay below the 55% ramp-up
-        // threshold. A dwell time avoids reacting to gaps between frames.
-        const bool canDownshift = !cooling && (pct >= 20u || touchBoost || dispBoost) && pct < 55u &&
-            level > activeFloor && busy * kTbGpuMHz[level] * 100u <= ns * kTbGpuMHz[level - 1u] * 50u;
+        const unsigned activeFloor = (effPct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
+        // Downshift only when the smoothed GPU utilization at the next lower OPP
+        // stays below 52%, avoiding thrashing on inter-frame gaps while shedding peak
+        // 903 MHz voltage whenever average GPU load is light (13-35% CPU-bound gaming).
+        const bool canDownshift = !cooling && (effPct >= 20u || touchBoost || dispBoost) && effPct < 55u &&
+            level > activeFloor && effPct * kTbGpuMHz[level] <= kTbGpuMHz[level - 1u] * 52u;
         downshiftNs = canDownshift ? downshiftNs + ns : 0u;
-        const uint64_t downHoldNs = (mode == TbPower::Performance) ? 300000000ull : kDownshiftNs;
+        const uint64_t downHoldNs = (mode == TbPower::Performance) ? 180000000ull : kDownshiftNs;
         unsigned target = level;
         if (cooling) {
             if (!ok || temp >= kHardCoolTemp) target = 1u;
             else target = (level > thermalPol.gpuCoolCap) ? thermalPol.gpuCoolCap : level;
             quietNs = 0;
-        } else if (pct >= 90u) {
+        } else if (effPct >= 90u) {
             const unsigned step = (mode == TbPower::Performance) ? ceiling : (level + 3u);
             target = (step <= ceiling) ? step : ceiling;
             quietNs = 0;
-        } else if (pct >= 72u) {
+        } else if (effPct >= 72u) {
             target = (level + 2u <= ceiling) ? level + 2u : ceiling;
             quietNs = 0;
-        } else if (pct >= 55u) {
+        } else if (effPct >= 55u) {
             target = (level + 1u <= ceiling) ? level + 1u : ceiling;
             quietNs = 0;
-        } else if (pct >= 20u || touchBoost || dispBoost) {
-            if (pct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
+        } else if (effPct >= 20u || touchBoost || dispBoost) {
+            if (effPct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
             else if (level < uiFloor) target = uiFloor;
             else if (downshiftNs >= downHoldNs) target = level - 1u;
             quietNs = 0;
-        } else if (pct >= 5u) {
+        } else if (effPct >= 5u) {
             quietNs += ns;
             if (quietNs >= timing.downshiftNs) {
                 const unsigned floorLvl = (fenceAgeNs <= timing.fenceNs) ? uiFloor : timing.idleFloor;
