@@ -1,7 +1,7 @@
 # TB710FU Clean-Room Status
 
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
-> `main` holds the hardware-verified `pl298` baseline; `dev` is ahead with `pl319`–`pl355` and clean-room governance updates.
+> `main` and `dev` are synced at the hardware-verified `pl367` baseline (`057C0AC8-609E-3C78-B132-BD98BF2B2FE4`).
 
 ## Hardware-Verified Subsystems (`pl298` Baseline, 2026-12-22)
 
@@ -20,9 +20,15 @@
 - **Wi-Fi 7 & Bluetooth (WCN7850, PR #14 + #16 + #38)**: `wifi=5` native `IO80211Controller` + `unixnu-wpa_supplicant` (CN 5 GHz + ch157, SAE/OWE/802.11r, cold-boot `airportd` auto-join `sta=6`, 0% loss); `bt=4` 3 Mbaud UART + QCA IBS + VSC shim.
 - **Platform Standby & Core Platform**: Internal UFS APFS root + persistent Data + `/` capacity forwarding (`0024`), NT36532 SPI touch, dual SY7758 backlight, ADSP GLINK battery/`AppleSMC`, `platform-sleep=1` single-press Power/Hall wake, App Store/FairPlay, PlayCover.
 
-## In-Tree `dev` Additions (`pl319`–`pl355`, Updated 2026-12-27)
+## In-Tree `dev` Additions (`pl319`–`pl367`, Updated 2026-12-27)
 
-> Stage note: `pl326`–`pl355` hardware-verified on macOS 27.3 (latest `pl355`: `C733A198-2116-3869-AE4D-5B2C6B4ACE9F`); `pl355` live physical sleep/wake `DCS 0x28/0x29` press-cycle and earlier `pl319`–`pl325l` items remain pending final sign-off.
+> Stage note: `pl326`–`pl367` hardware-verified on macOS 27.3 (latest `pl367`: `057C0AC8-609E-3C78-B132-BD98BF2B2FE4`); `pl355` live physical sleep/wake `DCS 0x28/0x29` press-cycle and earlier `pl319`–`pl325l` items remain pending final sign-off.
+
+- **Cortex-X4 3.30 GHz Unlock, Focal Isolation, Fastpath & GPU/Touch Tuning (`pl360`–`pl367`, Hardware-Verified)**:
+  - Disabled `DEVELOPMENT` UBSan (`0047`), compiled out per-syscall `recount_leave/enter_user` (`config_skip_precise_user_kernel_time`, `kern.precise_user_kernel_time=0`), and defaulted Apple `KF_*` `static_if` perf overrides (`0051`, preserving `COM5` CDC).
+  - Bright-screen Cortex-X4 `3302.4 MHz` unlock via APC1 peer (`cpu3..4`) PSCI collapse + `spi_mask=0x6` (`build-tb710fu-armcpu.py`), APC1 cluster packing (`0048`), kernel thread-group P0 routing (`0049`), and focal foreground X4 priority (`0050`) without 6T `E0` crowding.
+  - Dynamic GPU DCVS (`231 → 578 → 680–770 → 903 MHz`, `>8 ms` slow jobs `0.007%`), workload-aware anti-LMh thermal knees (`d2=2688 / d3=2630 MHz`, no `95°C` `1939 MHz` cliff), and adaptive 60/120 Hz touch drag pacing (`kern.tb710fu_touch_hz=0`).
+  - `pl367` hardware benchmarks: **Geekbench 7.1.2 `1796 SC / 4569 MC`**, **`CPU_1T = 193.29` / `CPU_6T = 987.90 Miter/s`**, **`64 MiB DRAM = 115.32 ns`**, **`MEM_COPY = 43.60 GB/s`**, **`UFS seq W/R = 1687 / 1668 MB/s`**, **`4K QD1 = 18,256 IOPS`**.
 
 - **SoC Scheduling, Idle Power & Deep Standby (`pl344c`–`pl355`, Hardware-Verified)**:
   - Linux-EAS-style all-P-busy `P→E` overflow gating (`0046`), 2 ms prime rebalance IPI rate-limit (`0039`), 2-tick `SustainedLoad` L3 (2035 MHz) / DDR lvl 9 unlock, and default A720 turbo OPP + EPSS `hw_mhz` telemetry: `CPU_1T = 186.02`, `CPU_6T = 1006.41 Miter/s`, `5T = 2.894 GHz`, `MEM_LAT 2M / 64M = 4.99 / 124.06 ns`.
@@ -53,5 +59,4 @@
 
 ## Branch Baseline
 
-- **`main`**: Synced with hardware-verified `pl298` (PRs #12–#38).
-- **`dev`**: Ahead of `main` with `pl319`–`pl325l`, UEFI extraction (`unixnu-tb710uefi`), and L1/L1.5 governance updates.
+- **`main` & `dev`**: Synced at hardware-verified `pl367` (`pl319`–`pl367`, UEFI extraction `unixnu-tb710uefi`, and L1/L1.5 clean-room governance).
