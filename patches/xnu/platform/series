@@ -38,3 +38,4 @@
 0048-tb710fu-edge-apc1-cluster-pack.patch
 0049-tb710fu-edge-keep-kernel-off-prime.patch
 0050-tb710fu-edge-focal-prime-isolation.patch
+0051-tb710fu-release-fastpath-trims.patch
