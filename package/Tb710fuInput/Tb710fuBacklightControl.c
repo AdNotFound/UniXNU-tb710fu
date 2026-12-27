@@ -128,6 +128,36 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pen_sysctl, "I", "TB710FU active stylus (Tab Pen Plus) enable (0/1)");
 
+static int pen_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[1152];
+    const size_t length = tb710fu_pen_status(status, sizeof(status));
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_status_sysctl, "A", "TB710FU NT36532 pen command, HID and report status");
+
+static int touch_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[512];
+    const size_t length = tb710fu_touch_status(status, sizeof(status));
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_touch_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, touch_status_sysctl, "A", "TB710FU NT36532 native and keyboard contacts, mode and HID delivery");
+
 static int pen_activity_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

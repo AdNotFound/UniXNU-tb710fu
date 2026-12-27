@@ -43,6 +43,7 @@
 #include "Opd2515TouchGesture.h"
 #include "Tb710fuKeyboard.h"
 #include "Tb710fuVirtualKeyboard.h"
+#include "Tb710fuTouchRouting.h"
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -206,8 +207,8 @@ struct InputBuffers {
     uint64_t trackpadVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t touchCtrlVtable[TB710FU_HID_VTABLE_SLOTS];
     opd2515_touch::TouchGestureEngine gesture;
-    opd2515_touch::GestureConfig activeCfg;
-    opd2515_kbd::KbdTouchSplitState kbdSplit;
+    tb_touch::Control requested;
+    tb_touch::Routing routing;
     uint64_t pogoTrackpadVtable[TB710FU_HID_VTABLE_SLOTS];
 };
 InputBuffers *gBuf = nullptr;
@@ -239,7 +240,7 @@ bool gHidMetaAttempted = false;
 bool gTouchReportSent = false;
 bool gKeysReportSent = false;
 bool gPointerReportSent = false;
-bool gPenReportSent = false;
+bool gPenReleasePending = false;
 bool gPenActive = false;
 volatile uint32_t gAlsReady = 0u;
 volatile uint32_t gAccelReady = 0u;
@@ -347,8 +348,11 @@ static void pogo_tp_diag_note_set(uint8_t report_id, uint32_t report_type,
 }
 
 /* OPD Touch Control / Gesture / 6KRO Virtual Keyboard state */
-volatile uint32_t gTouchActiveMode = opd2515_touch::kModeTouch;
-volatile uint32_t gTouchModeSeq = 1u;
+// Only the frame worker owns gesture state, active mode and contact history.
+// Feature callbacks commit complete requests under gTouchCfgLock.
+IOLock *gTouchCfgLock = nullptr;
+uint32_t gTouchActiveMode = opd2515_touch::kModeTouch;
+uint32_t gTouchModeSeq = 1u;
 volatile uint32_t gTouchCfgSeq = 1u;
 uint32_t gTouchAppliedCfgSeq = 0u;
 volatile uint32_t gTouchActionSeq = 0u;
@@ -459,14 +463,36 @@ IOReturn kbd_enqueue_6kro(uint8_t mods, const uint8_t keys[6])
 uint8_t gLastTouch[TB710FU_HID_TOUCH_BYTES];
 uint8_t gLastKeys[TB710FU_HID_KEY_BYTES];
 uint8_t gLastPointer[TB710FU_HID_POINTER_BYTES];
-uint8_t gLastPen[TB710FU_HID_PEN_BYTES];
+tb710fu_pen_delivery gPenDelivery = {};
 
 volatile int32_t gPenEnabled = 1;
 volatile uint32_t gPenDirty = 0u;
 volatile int32_t gPenLastCmdRc = -1;
 uint64_t gPenPairUntilNs;
 uint64_t gPenPairActiveUntilNs; // touch worker only
+tb710fu_nvt_pen_cmd gPenCommand = {};
+volatile uint32_t gPenCmdPending = 0u;
+volatile uint32_t gPenAttempts = 0u;
+volatile uint32_t gPenHidReady = 0u;
+volatile uint32_t gPenLive = 0u; // low byte HID flags, next byte valid NT36532 battery reading
 volatile uint32_t gPenFrames = 0u;
+volatile uint32_t gPenSamples = 0u;
+volatile uint32_t gPenTipDown = 0u, gPenTipUp = 0u, gPenLightDown = 0u;
+// Only the SPI poller owns the edge tracker. Readers see aggregate counts.
+uint64_t gPenPositiveNs = 0;
+volatile uint32_t gPenRaw[TB710FU_NVT_PEN_BINS] = {};
+volatile uint32_t gPenFirst[TB710FU_NVT_PEN_BINS] = {};
+volatile uint32_t gPenSwitchOnly = 0u, gPenSwitchHeld = 0u;
+volatile uint32_t gPenMetadata = 0u;
+volatile int32_t gPenModeEvent = -1;
+volatile uint32_t gPenModeFrames = 0u;
+volatile uint32_t gPenInvalid = 0u;
+volatile uint32_t gPenHidErrors = 0u;
+volatile uint32_t gPenTailReleases = 0u;
+volatile uint64_t gPenLastSampleNs = 0u;
+// Peaks are counted only for strokes delivered through the native HID.
+uint16_t gPenPeak;
+uint32_t gPenNativePeaks[TB710FU_NVT_PEN_BINS] = {};
 uint32_t gPenApproaches = 0u;
 volatile int32_t gPogoEnabled = 1;
 struct tb710fu_pogo_state gPogoState;
@@ -570,6 +596,10 @@ volatile uint32_t gTouchErrors = 0u;
 volatile uint32_t gTouchContacts = 0u;
 volatile uint32_t gTouchActiveReports = 0u;
 volatile uint32_t gTouchReportFailures = 0u;
+// Read-only summaries. Only the touch worker writes these fields.
+uint32_t gDirectPeak, gKeyPeak, gCancelled, gTrackpadFailures, gTrackpadReleases;
+uint32_t gTouchHotSwitches, gTouchSwitchUs;
+uint64_t gPublishedMode = (1ull << 32) | opd2515_touch::kModeTouch;
 volatile uint32_t gTouchLastX = 0u;
 volatile uint32_t gTouchLastY = 0u;
 volatile uint32_t gPointerReports = 0u;
@@ -1120,7 +1150,6 @@ OSNumber *hid_new_location_id_number(const void *)
     return OSNumber::withNumber(0x14400000u, 32);
 }
 
-void touch_apply_mode_change(uint32_t mode, const char *source);
 
 IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
 {
@@ -1131,13 +1160,15 @@ IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t r
         const uint8_t id = (uint8_t)(options & 0xffu);
         if (id == opd2515_touch::kTouchCtrlReportId && gBuf) {
             uint8_t pkt[opd2515_touch::kTouchCtrlReportLen] = {};
-            const uint32_t mode = __atomic_load_n(&gTouchActiveMode, __ATOMIC_ACQUIRE);
-            const uint32_t seq  = __atomic_load_n(&gTouchModeSeq, __ATOMIC_ACQUIRE);
-            opd2515_touch::GestureConfig cfg = gBuf->activeCfg;
+            if (!gTouchCfgLock) return kIOReturnNotReady;
+            IOLockLock(gTouchCfgLock);
+            const tb_touch::Control request = gBuf->requested;
+            IOLockUnlock(gTouchCfgLock);
+            auto cfg = request.cfg;
             cfg.imuValid = false;
             cfg.imuOrient = 0u;
             opd2515_touch::encodeTouchControlReport(
-                mode, seq, cfg,
+                request.mode, request.modeSeq, cfg,
                 opd2515_touch::kCtrlApplyMode | opd2515_touch::kCtrlApplyConfig | opd2515_touch::kCtrlApplyRotation,
                 pkt);
             const IOByteCount cap = report->getLength();
@@ -1295,19 +1326,12 @@ IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t r
             } else {
                 return kIOReturnBadArgument;
             }
-            opd2515_touch::TouchControlDecoded dec = {};
-            if (!opd2515_touch::decodeTouchControlReport(pkt, gBuf->activeCfg, dec)) return kIOReturnBadArgument;
-            if ((dec.applyMask & (opd2515_touch::kCtrlApplyConfig | opd2515_touch::kCtrlApplyRotation)) != 0u) {
-                gBuf->activeCfg = dec.cfg;
-                __atomic_add_fetch(&gTouchCfgSeq, 1u, __ATOMIC_RELEASE);
-                if ((dec.applyMask & opd2515_touch::kCtrlApplyRotation) != 0u && gTouchCtrlDevice) {
-                    gTouchCtrlDevice->setProperty("Opd2515DisplayRotation", (unsigned long long)(dec.cfg.displayRotation & 3u), 32);
-                }
-            }
-            if ((dec.applyMask & opd2515_touch::kCtrlApplyMode) != 0u) {
-                touch_apply_mode_change(dec.mode, "hid");
-            }
-            return kIOReturnSuccess;
+            if (!gTouchCfgLock || !gBuf) return kIOReturnNotReady;
+            IOLockLock(gTouchCfgLock);
+            const bool ok = gBuf->requested.request(pkt);
+            if (ok) __atomic_add_fetch(&gTouchCfgSeq, 1u, __ATOMIC_RELEASE);
+            IOLockUnlock(gTouchCfgLock);
+            return ok ? kIOReturnSuccess : kIOReturnBadArgument;
         }
         return kIOReturnUnsupported;
     }
@@ -1813,24 +1837,6 @@ bool touch_engine(void)
     return true;
 }
 
-void pointer_submit(int down, uint16_t x, uint16_t y)
-{
-    uint8_t report[TB710FU_HID_POINTER_BYTES];
-    unsigned length;
-
-    if (!gPointerReport || !gPointerVtableReady || !gPointerDevice) return;
-    length = tb710fu_hid_pointer_report(down, x, y, report, sizeof(report));
-    if (length == 0u) return;
-    if (gPointerReportSent && memcmp(report, gLastPointer, length) == 0) return;
-    if (submit_report(gPointerDevice, gBuf->pointerVtable, gPointerReport, report, length) !=
-        kIOReturnSuccess) {
-        return;
-    }
-    memcpy(gLastPointer, report, length);
-    gPointerReportSent = true;
-    __atomic_add_fetch(&gPointerReports, 1u, __ATOMIC_RELAXED);
-}
-
 static volatile uint64_t gTouchLastMach = 0;
 
 extern "C" uint64_t tb710fu_touch_last_mach(void)
@@ -1847,84 +1853,131 @@ static inline void note_hid_interaction(void)
     if (!prev || gapNs > 120000000ull) tb710fu_interaction_started(now);
 }
 
-// Only the touch worker owns the NT36532 command mailbox.
+// The touch worker is the only writer of the command mailbox. Leave the
+// bus available for point reports during the controller's 20 ms ACK wait.
 void apply_pen_mode()
 {
-    __atomic_store_n(&gPenDirty, 0u, __ATOMIC_RELEASE);
-    const int enabled = __atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
-    const int rc = tb710fu_nvt_set_pen_support(&gChip, enabled);
-    __atomic_store_n(&gPenLastCmdRc, rc, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
 }
 
-// Only this worker may write the SPI mailbox. A cancelled request, including
-// a lost UI client after the deadline, must leave the normal pen mode intact.
 void service_pen_pairing()
 {
+    auto &cmd = gPenCommand;
+    const uint64_t now = now_ns();
     uint64_t until = __atomic_load_n(&gPenPairUntilNs, __ATOMIC_ACQUIRE);
-    if (until && (now_ns() >= until || !tb710fu_pen_get() || tb710fu_backlight_is_off())) {
-        __atomic_compare_exchange_n(&gPenPairUntilNs, &until, 0ull, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        until = 0;
+    if (until && (now >= until || !tb710fu_pen_get() || tb710fu_backlight_is_off())) {
+        if (__atomic_compare_exchange_n(&gPenPairUntilNs, &until, 0ull, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) until = 0;
     }
-    if (gPenPairActiveUntilNs == until) return;
-    if (gPenPairActiveUntilNs) {
-        (void)tb710fu_nvt_set_pen_pairing(&gChip, 0);
-        gPenPairActiveUntilNs = 0;
-        apply_pen_mode();
+    if (cmd.pending && now < cmd.due_ns) return;
+    if (cmd.pending && ((cmd.mode == 2 && until != gPenPairActiveUntilNs) ||
+                        (cmd.mode <= 1 && __atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE)))) {
+        // Do not retry a superseded command. A start without an ACK may
+        // still be active, so the path below always sends discovery stop.
+        cmd.pending = 0;
+    }
+    if (!cmd.pending) {
+        if (gPenPairActiveUntilNs && (until != gPenPairActiveUntilNs ||
+                                      __atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE))) {
+            tb710fu_nvt_pen_begin(&cmd, 3);
+        } else if (__atomic_exchange_n(&gPenDirty, 0u, __ATOMIC_ACQ_REL)) {
+            tb710fu_nvt_pen_begin(&cmd, tb710fu_pen_get());
+        } else if (until && !gPenPairActiveUntilNs) {
+            gPenPairActiveUntilNs = until;
+            tb710fu_nvt_pen_begin(&cmd, 2);
+        } else {
+            return;
+        }
+        __atomic_store_n(&gPenCmdPending, 1u, __ATOMIC_RELEASE);
+    }
+    tb710fu_nvt_pen_step(&gChip, &cmd, now);
+    __atomic_store_n(&gPenAttempts, cmd.attempts, __ATOMIC_RELAXED);
+    if (cmd.rc == TB710FU_NVT_ERR_BUS && !gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
+    if (cmd.pending) {
+        cmd.due_ns = now_ns() + TB710FU_NVT_PEN_ACK_MS * 1000000ull;
         return;
     }
-    // Apply any pending enable or firmware restore before the manual search.
-    if (__atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE)) return;
-    const int rc = tb710fu_nvt_set_pen_pairing(&gChip, 1);
-    gPenPairActiveUntilNs = until;
-    if (rc != TB710FU_NVT_OK) {
-        // A missing ACK does not establish that the chip ignored the command.
-        // Drain it on the next worker pass even if all point reads fail.
-        __atomic_compare_exchange_n(&gPenPairUntilNs, &until, 0ull, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (cmd.mode == 3) {
+        gPenPairActiveUntilNs = 0;
+        apply_pen_mode(); // restore support even after a lost stop ACK
+    } else if (cmd.mode == 2) {
+        if (cmd.rc != TB710FU_NVT_OK) {
+            uint64_t failed = gPenPairActiveUntilNs;
+            __atomic_compare_exchange_n(&gPenPairUntilNs, &failed, 0ull, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+    } else {
+        __atomic_store_n(&gPenLastCmdRc, cmd.rc, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
 }
 
-void pen_submit(int in_range, int tip, int barrel1, int barrel2,
-                uint16_t x, uint16_t y, uint16_t pressure,
-                int8_t tilt_x, int8_t tilt_y)
+static int pen_write(void *, const uint8_t *report, int synthetic)
 {
-    uint8_t report[TB710FU_HID_PEN_BYTES];
-    unsigned length;
-
-    length = tb710fu_hid_pen_report(in_range, tip, barrel1, barrel2,
-                                    x, y, pressure, tilt_x, tilt_y,
-                                    report, sizeof(report));
-    if (!gPenReport || !gPenVtableReady || !gPenDevice || length == 0u) {
-        return;
+    if (!gPenReport || !gPenVtableReady || !gPenDevice ||
+        submit_report(gPenDevice, gBuf->penVtable, gPenReport, report, TB710FU_HID_PEN_BYTES) != kIOReturnSuccess) {
+        __atomic_add_fetch(&gPenHidErrors, 1u, __ATOMIC_RELAXED);
+        // Preserve the last delivered switch state but never refresh an old battery.
+        __atomic_fetch_and(&gPenLive, 0xffu, __ATOMIC_RELEASE);
+        return false;
     }
-    if (gPenReportSent && memcmp(report, gLastPen, length) == 0) return;
-    if (submit_report(gPenDevice, gBuf->penVtable, gPenReport, report, length) !=
-        kIOReturnSuccess) {
-        return;
+    if (report[1] & 1u) {
+        const uint16_t pressure = report[6] | (uint16_t(report[7]) << 8);
+        if (pressure > gPenPeak) gPenPeak = pressure;
+    } else if (gPenDelivery.last[1] & 1u) {
+        __atomic_add_fetch(&gPenNativePeaks[tb710fu_nvt_pen_bin(gPenPeak)], 1u, __ATOMIC_RELAXED);
+        gPenPeak = 0;
     }
-    memcpy(gLastPen, report, length);
-    gPenReportSent = true;
-    if (in_range) {
+    // The writer runs before the delivery state advances. Count successful
+    // edges, including recovered releases, never raw polls or rejected writes.
+    if ((gPenDelivery.last[1] ^ report[1]) & 1u) {
+        if (report[1] & 1u) {
+            __atomic_add_fetch(&gPenTipDown, 1u, __ATOMIC_RELAXED);
+            const unsigned p = report[6] | ((unsigned)report[7] << 8);
+            if (p && p <= 64u)
+                __atomic_add_fetch(&gPenLightDown, 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_add_fetch(&gPenTipUp, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    if (synthetic) {
+        // A recovered release can succeed even when the following press fails.
+        __atomic_store_n(&gPenLive, (uint32_t)report[1], __ATOMIC_RELEASE);
+    } else if (report[1] & 0x10u) {
         __atomic_add_fetch(&gPenFrames, 1u, __ATOMIC_RELAXED);
         note_hid_interaction();
     }
+    return true;
 }
 
-void pen_input(const uint8_t *report, size_t bytes)
+bool pen_submit(int in_range, int tip, int barrel1, int barrel2,
+                uint16_t x, uint16_t y, uint16_t pressure,
+                int8_t tilt_x, int8_t tilt_y, bool synthetic = false)
 {
-    tb710fu_nvt_pen pen{};
-    if (tb710fu_nvt_decode_pen(report, bytes, &pen) < 0) return;
-    if (pen.kind == TB710FU_NVT_PEN_CONTACT || pen.kind == TB710FU_NVT_PEN_HOVER) {
-        if (!gPenActive) __atomic_add_fetch(&gPenApproaches, 1u, __ATOMIC_RELEASE);
-        pen_submit(1, pen.kind == TB710FU_NVT_PEN_CONTACT, pen.btn1, pen.btn2,
-                   pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y);
-        gPenActive = true;
-    } else if (gPenActive && (pen.kind == TB710FU_NVT_PEN_ABSENT ||
-                              pen.kind == TB710FU_NVT_PEN_OUT_OF_RANGE)) {
-        pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
-        gPenActive = false;
+    uint8_t report[TB710FU_HID_PEN_BYTES];
+    if (!in_range) tip = barrel1 = barrel2 = 0;
+    if (!tip) pressure = 0;
+    if (!tb710fu_hid_pen_report(in_range, tip, barrel1, barrel2, x, y, pressure,
+                                tilt_x, tilt_y, report, sizeof(report))) return false;
+    return tb710fu_hid_pen_deliver(&gPenDelivery, report, synthetic, pen_write, nullptr);
+}
+
+/* Complete a missing tip-up at the last accepted HID location. */
+static void pen_leave()
+{
+    gPenPositiveNs = 0;
+    if (!gPenActive) return;
+    gPenReleasePending = true;
+    const auto &last = gPenDelivery.last;
+    const uint16_t x = last[2] | ((uint16_t)last[3] << 8);
+    const uint16_t y = last[4] | ((uint16_t)last[5] << 8);
+    // Release either barrel switch even when there was only hover, then leave.
+    if (last[1] & 7u) {
+        if (!pen_submit(1, 0, 0, 0, x, y, 0, 0, 0, true)) return;
     }
+    if (!pen_submit(0, 0, 0, 0, x, y, 0, 0, 0, true)) return;
+    gPenActive = false;
+    gPenReleasePending = false;
 }
 
 void pogo_trackpad_submit(const struct tb710fu_pogo_tp_report *report)
@@ -2590,10 +2643,8 @@ bool keyboard_submit(KeySource source, const Report &report)
 extern "C" unsigned native_legacy_vblank_hz(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_a750_busy_pct(void) __attribute__((weak_import));
 
-uint8_t gPrevTouchIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
-uint16_t gPrevTouchX[TB710FU_HID_TOUCH_MAX_CONTACTS];
-uint16_t gPrevTouchY[TB710FU_HID_TOUCH_MAX_CONTACTS];
-unsigned gPrevTouchCount = 0u;
+tb_touch::History gTouchHistory = {};
+tb_touch::Buttons gTrackpadButtons = {};
 TbTouchPacing gTouchPacing = {};
 TbTouchPacing gPointerPacing = {};
 int gTouchHzOverride = 0; // 0=auto (60 Hz during 3D GPU load, <=120 Hz desktop), 30..240=fixed
@@ -2650,119 +2701,131 @@ inline uint64_t dynamic_touch_pace_ticks(void)
     return ticks;
 }
 
-inline uint16_t norm_touch_coord(int32_t value, uint32_t logicalMax)
+tb_touch::Absolute gAbsolute = {};
+uint32_t gPointerFailures = 0;
+
+// Register only when requested. Merely attaching an absolute pointing
+// device can make a pointer visible on otherwise touch-only desktops.
+bool ensure_pointer()
 {
-    if (value <= 0) return 0u;
-    if ((uint32_t)value >= logicalMax) return TB710FU_HID_TOUCH_NORM_MAX;
-    return (uint16_t)(((uint64_t)(uint32_t)value * TB710FU_HID_TOUCH_NORM_MAX) / logicalMax);
+    if (gPointerDevice && gPointerVtableReady && gPointerReport) return true;
+    if (gPointerDevice || !gBuf) return false;
+    if (!gPointerReport)
+        gPointerReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POINTER_BYTES,
+                                                               kIODirectionNone);
+    if (!gPointerReport) return false;
+    gPointerDevice = create_hid_device("TB710FU Pointer", 0x01u, 0x02u, 0x17EFu, 0x0003u,
+                                       gBuf->pointerVtable, kHidPointer);
+    if (!gPointerDevice) return false;
+    if (!start_hid_device(gPointerDevice, "TB710FU Pointer")) {
+        gPointerDevice->release();
+        gPointerDevice = nullptr;
+        return false;
+    }
+    gPointerReportSent = false;
+    return gPointerVtableReady;
 }
 
-void touch_submit(const struct tb710fu_track_point *points, int count)
+bool pointer_submit(tb_touch::PointerAction action, uint16_t x, uint16_t y)
 {
-    struct tb710fu_hid_contact contacts[TB710FU_HID_TOUCH_MAX_CONTACTS];
-    uint8_t report[TB710FU_HID_TOUCH_BYTES];
-    uint8_t nextIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
-    uint16_t nextX[TB710FU_HID_TOUCH_MAX_CONTACTS];
-    uint16_t nextY[TB710FU_HID_TOUCH_MAX_CONTACTS];
-    unsigned slot = 0u;
-    unsigned downCount = 0u;
-    unsigned length;
-
-    if (!gTouchReport || !gTouchVtableReady || !gTouchDevice) return;
-    memset(contacts, 0, sizeof(contacts));
-
-    for (int i = 0; i < count && slot < TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
-        const uint8_t id = (uint8_t)(points[i].id & 0xFFu);
-        const uint16_t nx = norm_touch_coord(points[i].x, TB710FU_HID_TOUCH_LOGICAL_X);
-        const uint16_t ny = norm_touch_coord(points[i].y, TB710FU_HID_TOUCH_LOGICAL_Y);
-        contacts[slot].id = id;
-        contacts[slot].active = 1;
-        contacts[slot].x = nx;
-        contacts[slot].y = ny;
-        nextIds[slot] = id;
-        nextX[slot] = nx;
-        nextY[slot] = ny;
-        ++slot;
+    if (!gPointerReport || !gPointerVtableReady || !gPointerDevice || !gBuf) return false;
+    const bool down = action == tb_touch::Press || action == tb_touch::Drag;
+    const uint64_t pace = down ? dynamic_touch_pace_ticks() : 0;
+    if (action == tb_touch::Drag && !gPointerPacing.due(mach_absolute_time(), pace))
+        return false;
+    uint8_t report[TB710FU_HID_POINTER_BYTES];
+    const unsigned len = tb710fu_hid_pointer_report(down, x, y, report, sizeof(report));
+    if (!len) return false;
+    if (gPointerReportSent && !memcmp(report, gLastPointer, len)) return true;
+    // Preserve the original move-before-click ordering for WindowServer.
+    if (action == tb_touch::Press) IOSleep(1);
+    if (submit_report(gPointerDevice, gBuf->pointerVtable, gPointerReport, report, len) !=
+        kIOReturnSuccess) {
+        __atomic_add_fetch(&gPointerFailures, 1u, __ATOMIC_RELAXED);
+        return false;
     }
-    downCount = slot;
+    if (down) gPointerPacing.sent(mach_absolute_time(), pace, action == tb_touch::Press);
+    memcpy(gLastPointer, report, len);
+    gPointerReportSent = true;
+    __atomic_add_fetch(&gPointerReports, 1u, __ATOMIC_RELAXED);
+    return true;
+}
 
-    /* Emit explicit tip-up (Tip=0, TouchValid=1) for every previously active
-     * contact ID that vanished in this frame, matching NativeHidInput.cpp. */
-    for (unsigned j = 0u; j < gPrevTouchCount && slot < TB710FU_HID_TOUCH_MAX_CONTACTS; ++j) {
-        const uint8_t prevId = gPrevTouchIds[j];
-        bool stillDown = false;
-        for (unsigned i = 0u; i < downCount; ++i) {
-            if (nextIds[i] == prevId) {
-                stillDown = true;
-                break;
+void touch_submit(const tb_touch::Frame &frame)
+{
+    if (!gTouchReport || !gTouchVtableReady || !gTouchDevice || !gBuf) return;
+    if (!frame.count && !gTouchHistory.count && gTouchReportSent) return;
+    gTouchHistory.publish(frame, [&frame](const tb710fu_hid_contact *contacts, unsigned slot,
+                                    unsigned downCount, bool topologyChanged) {
+        uint8_t report[TB710FU_HID_TOUCH_BYTES];
+        const uint64_t submitNow = mach_absolute_time();
+        const uint64_t paceTicks = dynamic_touch_pace_ticks();
+        if (!topologyChanged && downCount && gTouchReportSent && !gTouchPacing.due(submitNow, paceTicks)) return false;
+
+        const unsigned length = tb710fu_hid_touch_report(contacts, slot, report, sizeof(report));
+        if (length == 0u) return false;
+        if (gTouchReportSent && memcmp(report, gLastTouch, length) == 0) return true;
+        if (submit_report(gTouchDevice, gBuf->touchVtable, gTouchReport, report, length) != kIOReturnSuccess) {
+            const uint32_t failures = __atomic_add_fetch(&gTouchReportFailures, 1u, __ATOMIC_RELAXED);
+            if (failures == 1u || failures % 100u == 0u) {
+                TB710FU_LOG("touch: report rejected (%u)\n", failures);
             }
+            return false;
         }
-        if (!stillDown) {
-            contacts[slot].id = prevId;
-            contacts[slot].active = 0;
-            contacts[slot].x = gPrevTouchX[j];
-            contacts[slot].y = gPrevTouchY[j];
-            ++slot;
-        }
-    }
-
-    /* When no fingers are down and none just lifted, do not flood idle reports. */
-    if (slot == 0u && gTouchReportSent) return;
-
-    /* Dynamically pace continuous drag HID reports to the live panel refresh rate
-     * (e.g. 60/120/144 Hz) so Catalyst/AppKit does not burn main-thread CPU on
-     * redundant sub-frame touch events, while keeping all touch-down/touch-up
-     * transitions immediate (zero tap/lift latency). */
-    bool topologyChanged = (downCount != gPrevTouchCount) || (slot != downCount);
-    if (!topologyChanged) {
-        for (unsigned i = 0u; i < downCount; ++i) {
-            bool found = false;
-            for (unsigned j = 0u; j < gPrevTouchCount; ++j) {
-                if (gPrevTouchIds[j] == nextIds[i]) {
-                    found = true;
-                    break;
-                }
+        if (downCount) __atomic_add_fetch(&gTouchActiveReports, 1u, __ATOMIC_RELAXED);
+        if (topologyChanged) {
+            unsigned direct = 0, key = 0, cancelled = 0;
+            for (unsigned i = 0; i < downCount; ++i) {
+                if (frame.keys & tb_touch::bit(contacts[i].id)) ++key;
+                else ++direct;
             }
-            if (!found) {
-                topologyChanged = true;
-                break;
-            }
+            for (unsigned i = downCount; i < slot; ++i)
+                if (contacts[i].active == TB710FU_TOUCH_CANCELLED) ++cancelled;
+            if (direct > __atomic_load_n(&gDirectPeak, __ATOMIC_RELAXED))
+                __atomic_store_n(&gDirectPeak, direct, __ATOMIC_RELAXED);
+            if (key > __atomic_load_n(&gKeyPeak, __ATOMIC_RELAXED))
+                __atomic_store_n(&gKeyPeak, key, __ATOMIC_RELAXED);
+            if (cancelled) __atomic_add_fetch(&gCancelled, cancelled, __ATOMIC_RELAXED);
         }
-    }
-    const uint64_t submitNow = mach_absolute_time();
-    const uint64_t paceTicks = dynamic_touch_pace_ticks();
-    if (!topologyChanged && downCount && gTouchReportSent && !gTouchPacing.due(submitNow, paceTicks)) return;
+        gTouchPacing.sent(submitNow, paceTicks, topologyChanged);
+        memcpy(gLastTouch, report, length);
+        gTouchReportSent = true;
+        return true;
+    });
+}
 
-    length = tb710fu_hid_touch_report(contacts, slot, report, sizeof(report));
-    if (length == 0u) return;
-    if (gTouchReportSent && memcmp(report, gLastTouch, length) == 0) return;
-    if (submit_report(gTouchDevice, gBuf->touchVtable, gTouchReport, report, length) != kIOReturnSuccess) {
-        const uint32_t failures = __atomic_add_fetch(&gTouchReportFailures, 1u, __ATOMIC_RELAXED);
-        if (failures == 1u || failures % 100u == 0u) {
-            TB710FU_LOG("touch: report rejected (%u)\n", failures);
-        }
-        return;
-    }
-    // Track the contacts accepted by HID so a failed tip-up is retried on the next poll.
-    gPrevTouchCount = downCount;
-    for (unsigned j = 0u; j < downCount; ++j) {
-        gPrevTouchIds[j] = nextIds[j];
-        gPrevTouchX[j] = nextX[j];
-        gPrevTouchY[j] = nextY[j];
-    }
-    if (downCount) __atomic_add_fetch(&gTouchActiveReports, 1u, __ATOMIC_RELAXED);
-    gTouchPacing.sent(submitNow, paceTicks, topologyChanged);
-    memcpy(gLastTouch, report, length);
-    gTouchReportSent = true;
+void touch_cancel_all()
+{
+    tb_touch::Frame frame = {};
+    frame.cancelAll = true;
+    touch_submit(frame);
+}
+
+bool trackpad_send(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH)
+{
+    uint8_t report[opd2515_touch::kTrackpadReportLen];
+    if (!gTrackpadReport || !gTrackpadVtableReady || !gTrackpadDevice || !gBuf) return false;
+    opd2515_touch::encodeTrackpadReport(buttons, dx, dy, scrollV, scrollH, report);
+    if (submit_report(gTrackpadDevice, gBuf->trackpadVtable, gTrackpadReport,
+                      report, sizeof(report)) == kIOReturnSuccess) return true;
+    __atomic_add_fetch(&gTrackpadFailures, 1u, __ATOMIC_RELAXED);
+    return false;
+}
+
+bool trackpad_release(uint8_t buttons, bool)
+{
+    if (!trackpad_send(buttons, 0, 0, 0, 0)) return false;
+    __atomic_add_fetch(&gTrackpadReleases, 1u, __ATOMIC_RELAXED);
+    return true;
 }
 
 void trackpad_submit(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH)
 {
-    uint8_t report[opd2515_touch::kTrackpadReportLen];
-    if (!gTrackpadReport || !gTrackpadVtableReady || !gTrackpadDevice || !gBuf) return;
-    note_hid_interaction();
-    opd2515_touch::encodeTrackpadReport((uint8_t)(buttons & 0x07u), dx, dy, scrollV, scrollH, report);
-    (void)submit_report(gTrackpadDevice, gBuf->trackpadVtable, gTrackpadReport, report, sizeof(report));
+    if (buttons || dx || dy || scrollV || scrollH) note_hid_interaction();
+    gTrackpadButtons.submit(buttons, [=](uint8_t state, bool motion) {
+        if (!motion) return trackpad_release(state, false);
+        return trackpad_send(state, dx, dy, scrollV, scrollH);
+    });
 }
 
 void touch_notify_mode(uint32_t mode, uint32_t seq)
@@ -2779,31 +2842,60 @@ void touch_notify_mode(uint32_t mode, uint32_t seq)
     }
 }
 
-void touch_apply_mode_change(uint32_t mode, const char *source)
+void touch_apply_config()
 {
-    if (mode < 1u || mode > 4u) mode = opd2515_touch::kModeTouch;
-    const uint32_t prev = __atomic_exchange_n(&gTouchActiveMode, mode, __ATOMIC_ACQ_REL);
-    const uint32_t seq  = __atomic_add_fetch(&gTouchModeSeq, 1u, __ATOMIC_ACQ_REL);
-    if (gBuf) {
-        opd2515_touch::resetGestureSession(gBuf->gesture);
-        opd2515_kbd::resetKbdTouchSplitContacts(gBuf->kbdSplit);
+    if (!gBuf || !gTouchCfgLock ||
+        __atomic_load_n(&gTouchCfgSeq, __ATOMIC_ACQUIRE) == gTouchAppliedCfgSeq) return;
+    IOLockLock(gTouchCfgLock);
+    const auto request = gBuf->requested;
+    gTouchAppliedCfgSeq = __atomic_load_n(&gTouchCfgSeq, __ATOMIC_RELAXED);
+    IOLockUnlock(gTouchCfgLock);
+
+    const bool modeChanged = request.modeSeq != gTouchModeSeq;
+    if (modeChanged && tb_touch::needsPointer(request.mode) && !ensure_pointer()) {
+        // Keep a working input mode and make the fallback visible to report 6.
+        // Do not overwrite an intervening request made during HID startup.
+        IOLockLock(gTouchCfgLock);
+        if (gBuf->requested.modeSeq == request.modeSeq) {
+            gBuf->requested.mode = gTouchActiveMode;
+            ++gBuf->requested.modeSeq;
+            __atomic_add_fetch(&gTouchCfgSeq, 1u, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(gTouchCfgLock);
+        TB710FU_LOG("touch: absolute pointer unavailable, retaining mode %u\n", gTouchActiveMode);
+        return;
     }
-    trackpad_submit(0u, 0, 0, 0, 0);
+    const bool rotated = request.cfg.displayRotation != gBuf->gesture.cfg.displayRotation;
+    if (modeChanged || rotated) {
+        gAbsolute.release(false, pointer_submit);
+        touch_cancel_all();
+        opd2515_touch::resetGestureSession(gBuf->gesture);
+        gBuf->routing.reset(true);
+        trackpad_submit(0u, 0, 0, 0, 0);
+    }
+    gBuf->gesture.cfg = request.cfg;
+    __atomic_store_n(&gSwapVolume, request.cfg.dynamicVolumeKeys &&
+                     (request.cfg.displayRotation & 2u), __ATOMIC_RELEASE);
+    if (rotated && gTouchCtrlDevice)
+        gTouchCtrlDevice->setProperty("Opd2515DisplayRotation",
+                                      (unsigned long long)(request.cfg.displayRotation & 3u), 32);
+    if (!modeChanged) return;
+    gTouchActiveMode = request.mode;
+    gTouchModeSeq = request.modeSeq;
+    __atomic_store_n(&gPublishedMode, (uint64_t(request.modeSeq) << 32) | request.mode, __ATOMIC_RELEASE);
     if (gKbdQueueLock && __atomic_load_n(&gKbdRunning, __ATOMIC_ACQUIRE)) {
         IOLockLock(gKbdQueueLock);
-        gPendingMode = mode;
-        gPendingModeSeq = seq;
+        gPendingMode = request.mode;
+        gPendingModeSeq = request.modeSeq;
         IOLockWakeup(gKbdQueueLock, &gKbdQueue, true);
         IOLockUnlock(gKbdQueueLock);
     } else {
-        touch_notify_mode(mode, seq);
+        touch_notify_mode(request.mode, request.modeSeq);
     }
-    if (prev != mode) {
-        TB710FU_LOG("touch: mode %u -> %u via %s seq=%u\n", prev, mode, source ? source : "?", seq);
-    }
+    TB710FU_LOG("touch: mode %u seq=%u\n", request.mode, request.modeSeq);
 }
 
-void apply_gesture_output(const opd2515_touch::GestureOutput &go)
+void apply_gesture_output(const opd2515_touch::GestureOutput &go, uint64_t frameStart = 0)
 {
     if (go.emitTrackpad) {
         trackpad_submit(go.buttons, go.relX, go.relY, go.scrollV, go.scrollH);
@@ -2884,11 +2976,20 @@ void apply_gesture_output(const opd2515_touch::GestureOutput &go)
             break;
         }
         case opd2515_touch::kGestKeyToggleMode: {
-            const uint32_t cur = __atomic_load_n(&gTouchActiveMode, __ATOMIC_ACQUIRE);
-            const uint32_t nxt = (cur == opd2515_touch::kModeTrackpad)
-                                     ? opd2515_touch::kModeTouch
-                                     : opd2515_touch::kModeTrackpad;
-            touch_apply_mode_change(nxt, "4f-tap");
+            if (!gTouchCfgLock || !gBuf) break;
+            IOLockLock(gTouchCfgLock);
+            const uint32_t before = gTouchModeSeq;
+            const bool toggled = gBuf->requested.toggle(before);
+            if (toggled)
+                __atomic_add_fetch(&gTouchCfgSeq, 1u, __ATOMIC_RELEASE);
+            IOLockUnlock(gTouchCfgLock);
+            touch_apply_config();
+            if (toggled && frameStart && gTouchModeSeq == before + 1u) {
+                // Time the final frame on the worker. This excludes scanning, the
+                // inter-tap interval, WindowServer and UI notification delivery.
+                __atomic_store_n(&gTouchSwitchUs, uint32_t((now_ns() - frameStart) / 1000u), __ATOMIC_RELAXED);
+                __atomic_add_fetch(&gTouchHotSwitches, 1u, __ATOMIC_RELAXED);
+            }
             break;
         }
         default:
@@ -3014,76 +3115,17 @@ void kbd_inject_thread_entry(void *, wait_result_t)
 
 void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedCount)
 {
-    if (!gBuf) {
-        touch_submit(points, clampedCount);
-        return;
-    }
-    const uint32_t cfgSeq = __atomic_load_n(&gTouchCfgSeq, __ATOMIC_ACQUIRE);
-    if (cfgSeq != gTouchAppliedCfgSeq) {
-        gBuf->gesture.cfg = gBuf->activeCfg;
-        __atomic_store_n(&gSwapVolume, gBuf->gesture.cfg.dynamicVolumeKeys &&
-                         (gBuf->gesture.cfg.displayRotation & 2u), __ATOMIC_RELEASE);
-        gTouchAppliedCfgSeq = cfgSeq;
-    }
-    const uint32_t mode = __atomic_load_n(&gTouchActiveMode, __ATOMIC_ACQUIRE);
-    const uint32_t nowMs = (uint32_t)(now_ns() / 1000000ull);
-    int32_t xs[opd2515_touch::kMaxContacts] = {};
-    int32_t ys[opd2515_touch::kMaxContacts] = {};
-    int32_t ids[opd2515_touch::kMaxContacts] = {};
-    int32_t ws[opd2515_touch::kMaxContacts] = {};
-    const uint32_t n = (clampedCount > (int)opd2515_touch::kMaxContacts)
-                           ? opd2515_touch::kMaxContacts
-                           : (clampedCount > 0 ? (uint32_t)clampedCount : 0u);
-    for (uint32_t i = 0u; i < n; ++i) {
-        xs[i] = points[i].x;
-        ys[i] = points[i].y;
-        ids[i] = (int32_t)points[i].id;
-        ws[i] = points[i].pressure;
-    }
-
-    if (mode == opd2515_touch::kModeTrackpad) {
-        const opd2515_kbd::KbdDirectRect rect1 = opd2515_kbd::unpackDirectRect(
-            __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
-        const opd2515_kbd::KbdDirectRect rect2 = opd2515_kbd::unpackDirectRect(
-            __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE));
-        const opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
-            gBuf->kbdSplit, rect1, rect2, n, xs, ys, ids, ws);
-        if (split.emitDirectTouch) {
-            struct tb710fu_track_point dpts[opd2515_touch::kMaxContacts] = {};
-            for (uint32_t i = 0u; i < split.directCount && i < opd2515_touch::kMaxContacts; ++i) {
-                dpts[i].id = (uint8_t)(split.directIds[i] & 0xff);
-                dpts[i].x = split.directXs[i];
-                dpts[i].y = split.directYs[i];
-                dpts[i].pressure = split.directWs[i];
-            }
-            touch_submit(dpts, (int)split.directCount);
-        } else if (gPrevTouchCount != 0u) {
-            touch_submit(nullptr, 0);
-        }
-        if (split.emitTrackpadFrame) {
-            opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-                gBuf->gesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs);
-            apply_gesture_output(go);
-        }
-    } else {
-        opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-            gBuf->gesture, mode, n, xs, ys, ids, nowMs);
-        if (go.cancelDirectTouch || go.suppressDirectTouch) {
-            touch_submit(nullptr, 0);
-        } else if (go.edgeDropMask != 0u) {
-            struct tb710fu_track_point fpts[opd2515_touch::kMaxContacts] = {};
-            int fn = 0;
-            for (uint32_t i = 0u; i < n; ++i) {
-                const uint32_t sl = (uint32_t)(ids[i] >= 0 ? ids[i] : (int32_t)i) % opd2515_touch::kMaxContacts;
-                if ((go.edgeDropMask & (1u << sl)) != 0u) continue;
-                fpts[fn++] = points[i];
-            }
-            touch_submit(fpts, fn);
-        } else {
-            touch_submit(points, clampedCount);
-        }
-        apply_gesture_output(go);
-    }
+    if (!gBuf) return;
+    const uint64_t start = now_ns();
+    const auto frame = gBuf->routing.route(
+        gBuf->gesture, gTouchActiveMode, uint32_t(start / 1000000ull),
+        points, clampedCount > 0 ? unsigned(clampedCount) : 0u,
+        opd2515_kbd::unpackDirectRect(__atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE)),
+        opd2515_kbd::unpackDirectRect(__atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE)));
+    touch_submit(frame);
+    if (tb_touch::needsPointer(gTouchActiveMode))
+        gAbsolute.update(frame.cursor, pointer_submit);
+    apply_gesture_output(frame.gesture, start);
 }
 
 void touch_loop(void)
@@ -3092,15 +3134,10 @@ void touch_loop(void)
     unsigned errors = 0u;
     bool firstContactLogged = false;
     bool firstRawLogged = false;
-    bool waitForLift = false;
-    uint8_t pointerId = 0u;
-    uint16_t pointerX = 0u;
-    uint16_t pointerY = 0u;
     uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
     uint64_t warmPollTicks = 0, lastContact = 0;
     uint64_t recoveryCooldownTicks = 0, lastRecoveryMach = 0;
     unsigned watchdogStreak = 0u;
-    tb710fu_nvt_resume resume{};
     bool dtwDown = false;
     uint64_t dtwDownNs = 0u;
     uint16_t dtwDownX = 0u, dtwDownY = 0u;
@@ -3110,24 +3147,56 @@ void touch_loop(void)
     nanoseconds_to_absolutetime(250000000ull, &warmPollTicks);
     nanoseconds_to_absolutetime(2000000000ull, &recoveryCooldownTicks);
 
+    auto &penCmd = gPenCommand;
+    tb710fu_nvt_resume resume{};
+    bool hadFingers = false;
+    uint64_t penLastNs = 0, penDetectNs = 0;
+    auto pollSleep = [&](unsigned ms, const uint32_t *wakeGen = nullptr) {
+        const uint64_t activeNs = gPenActive && !gPenReleasePending ? penLastNs : 0;
+        if (activeNs || penCmd.pending)
+            ms = tb710fu_nvt_pen_wait_ms(&penCmd, activeNs, now_ns(), ms);
+        if (penDetectNs) ms = tb710fu_nvt_pen_acquire_ms(penDetectNs, now_ns(), ms);
+        if (!ms) return;
+        if (wakeGen) touch_wait_next_frame(ms, *wakeGen);
+        else IOSleep(ms);
+    };
+    tb_touch::PenPalmGuard palm = {};
+    bool displayOff = false;
     while (!gStop) {
         service_pen_pairing();
+        if (gTrackpadButtons.release) gTrackpadButtons.flush(trackpad_release);
+        if (gAbsolute.pending) gAbsolute.release(gAbsolute.wait, pointer_submit);
+        touch_apply_config();
+        if (penDetectNs && !tb710fu_pen_get()) penDetectNs = 0;
+        if (gPenReleasePending || (gPenActive && !tb710fu_pen_get())) {
+            pen_leave();
+        } else if (gPenActive && now_ns() - penLastNs >= TB710FU_NVT_PEN_TAIL_NS) {
+            __atomic_add_fetch(&gPenTailReleases, 1u, __ATOMIC_RELAXED);
+            pen_leave();
+        }
         if (tb710fu_backlight_is_off()) {
+            pen_leave();
+            penLastNs = 0;
+            palm = {};
+            penDetectNs = 0;
             resume = {};
-            if (pointerId != 0u) {
-                pointer_submit(0, pointerX, pointerY);
-                pointerId = 0u;
+            hadFingers = false;
+            if (!displayOff && gBuf) {
+                opd2515_touch::resetGestureSession(gBuf->gesture);
+                gBuf->routing.reset(false);
+                trackpad_submit(0, 0, 0, 0, 0);
             }
-            if (gPrevTouchCount != 0u) {
-                touch_submit(nullptr, 0);
+            displayOff = true;
+            gAbsolute.release(false, pointer_submit);
+            if (gTouchHistory.count != 0u) {
+                touch_cancel_all();
             }
             lastContact = 0;
             if (!__atomic_load_n(&gDtwEnabled, __ATOMIC_RELAXED) ||
                 tb710fu_cover_is_closed() == 1) {
                 dtwDown = false;
                 dtwHaveFirst = false;
-                waitForLift = false;
-                IOSleep(500);
+                pollSleep(gPenReleasePending ? 20 : 500);
                 continue;
             }
             struct tb710fu_nvt_point dtwPts[TB710FU_NVT_MAX_CONTACTS];
@@ -3136,7 +3205,7 @@ void touch_loop(void)
                 if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
                 dtwDown = false;
                 dtwHaveFirst = false;
-                IOSleep(40);
+                pollSleep(40);
                 continue;
             }
             const int dtwCount = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
@@ -3174,7 +3243,7 @@ void touch_loop(void)
                         }
                         if (secondMatch) {
                             dtwHaveFirst = false;
-                            waitForLift = true;
+                            gAbsolute.wait = true;
                             const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
                             (void)tb710fu_backlight_power(true);
                             if (IOPMrootDomain *root = ::IOService::getPMRootDomain()) {
@@ -3195,9 +3264,11 @@ void touch_loop(void)
                     dtwHaveFirst = false;
                 }
             }
-            IOSleep((dtwDown || dtwHaveFirst) ? 20 : 45);
+            pollSleep((dtwDown || dtwHaveFirst) ? 20 : 45);
             continue;
         }
+        if (displayOff) __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
+        displayOff = false;
         dtwDown = false;
         dtwHaveFirst = false;
         const uint32_t irqGenBefore = __atomic_load_n(&gTouchIrqWakeGen, __ATOMIC_ACQUIRE);
@@ -3219,7 +3290,7 @@ void touch_loop(void)
             if (errors == 1u || (errors % 100u) == 0u)
                 TB710FU_LOG("touch: point report read failed (%u)\n", errors);
             if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
-            IOSleep(20);
+            pollSleep(20);
             continue;
         }
         if (!firstRawLogged) {
@@ -3234,15 +3305,35 @@ void touch_loop(void)
                             reportBuf[6], reportBuf[7], reportBuf[8], reportBuf[9], reportBuf[10], reportBuf[11]);
             }
         }
-        const bool penNotification = tb710fu_nvt_pen_notification(reportBuf, sizeof(reportBuf));
-        count = penNotification ? 0 : tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
+        const int modeEvent = tb710fu_nvt_pen_notification(reportBuf, sizeof(reportBuf)) ? reportBuf[2] : -1;
+        if (modeEvent >= 0) {
+            // A DPR interrupts a consecutive 0x77 run without completing wake.
+            resume.streak = 0u;
+            watchdogStreak = 0u;
+            if (!modeEvent) pen_leave();
+            // DETECT / ENTER / LEAVE are notifications, never point reports.
+            // Skip the entire report as the same-board NT36XXX driver does.
+            if (modeEvent <= 2) {
+                __atomic_store_n(&gPenModeEvent, modeEvent, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&gPenModeFrames, 1u, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&gPenInvalid, 1u, __ATOMIC_RELAXED);
+            }
+            // An intervening metadata page must not restore the 16 ms idle
+            // interval before the first tip sample. LEAVE cancels acquisition.
+            penDetectNs = (modeEvent == 1 || modeEvent == 2) && tb710fu_pen_get()
+                            ? now_ns() : 0;
+            pollSleep((gPenActive || modeEvent <= 2) ? 2u : 8u);
+            continue;
+        }
+        count = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
                                           TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                           rawPoints, TB710FU_NVT_MAX_CONTACTS);
         const bool resumeRecovery = tb710fu_nvt_resume_recovery(&resume, count, reportBuf[0]);
         if (count == TB710FU_NVT_ERR_FRAME) {
             if (reportBuf[0] == 0x77u) {
                 if (!resumeRecovery || tb710fu_backlight_is_off()) {
-                    IOSleep(10);
+                    pollSleep(10);
                     continue;
                 }
             } else {
@@ -3255,17 +3346,27 @@ void touch_loop(void)
                 const uint64_t now = mach_absolute_time();
                 if (lastRecoveryMach == 0u || now < lastRecoveryMach ||
                     (now - lastRecoveryMach) >= recoveryCooldownTicks) {
+                    pen_leave();
+                    penLastNs = 0;
+                    palm = {};
+                    penDetectNs = 0;
+                    penCmd = {};
+                    gPenPairActiveUntilNs = 0;
+                    hadFingers = false;
+                    resume.streak = 0u;
+                    __atomic_store_n(&gPenLastCmdRc, TB710FU_NVT_ERR_FW, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
                     lastRecoveryMach = now;
                     watchdogStreak = 0u;
-                    resume.streak = 0u;
-                    if (pointerId != 0u) {
-                        pointer_submit(0, pointerX, pointerY);
-                        pointerId = 0u;
+                    gAbsolute.release(false, pointer_submit);
+                    if (gTouchHistory.count != 0u) {
+                        touch_cancel_all();
                     }
-                    if (gPrevTouchCount != 0u) {
-                        touch_submit(nullptr, 0);
+                    if (gBuf) {
+                        opd2515_touch::resetGestureSession(gBuf->gesture);
+                        gBuf->routing.reset(false);
+                        trackpad_submit(0, 0, 0, 0, 0);
                     }
-                    waitForLift = false;
                     struct tb710fu_nvt_dl_diag diag{};
                     const int dlRc = tb710fu_nvt_download_firmware(&gChip, gTouchFw, gTouchFwBytes, &diag);
                     struct tb710fu_nvt_fw_info fwInfo{};
@@ -3281,7 +3382,7 @@ void touch_loop(void)
                     }
                     if (ok) {
                         __atomic_store_n(&gTouchFwVer, (uint32_t)fwInfo.fw_ver, __ATOMIC_RELAXED);
-                        apply_pen_mode();
+                        __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
                     }
                     TB710FU_LOG("touch: watchdog fw reload rc=%d ok=%d fw=0x%02x buf=0x%06x rst=%02x %02x\n",
                                 dlRc, ok ? 1 : 0, ok ? fwInfo.fw_ver : 0u, gChip.event_buf,
@@ -3289,38 +3390,81 @@ void touch_loop(void)
                     continue;
                 }
             }
-            IOSleep(resumeRecovery ? 10 : 16);
+            pollSleep(resumeRecovery ? 10 : 16);
             continue;
         }
         if (count < 0) continue;
         watchdogStreak = 0u;
 
-        if (__atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE)) {
-            apply_pen_mode();
-            if (!__atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE) && gPenActive) {
-                pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
-                gPenActive = false;
-            }
-        }
-
         /* Do not wake on touch while the panel is off; only the Power button wakes. */
         if (tb710fu_backlight_is_off()) {
-            IOSleep(100);
+            pen_leave();
+            penLastNs = 0;
+            palm = {};
+            __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
+            pollSleep(gPenReleasePending ? 20 : 100);
             continue;
         }
-        if (__atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE)) {
-            pen_input(reportBuf, sizeof(reportBuf));
+        if (!gPenReleasePending && tb710fu_pen_get()) {
+            struct tb710fu_nvt_pen pen{};
+            const int state = tb710fu_nvt_decode_pen(reportBuf, sizeof(reportBuf), &pen);
+            if (state == 1 && (pen.kind == TB710FU_NVT_PEN_CONTACT ||
+                               pen.kind == TB710FU_NVT_PEN_HOVER)) {
+                penDetectNs = 0;
+                const uint64_t sampleNs = now_ns();
+                // A rejected HID write does not make a physical palm a tap.
+                const bool ready = palm.acquire(sampleNs, [](bool entering) {
+                    if (entering && gBuf) {
+                        opd2515_touch::resetGestureSession(gBuf->gesture);
+                        gBuf->routing.reset(false);
+                    }
+                    if (entering || gAbsolute.held.id) gAbsolute.release(false, pointer_submit);
+                    if (gTouchHistory.count) touch_cancel_all();
+                    if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
+                    return !gAbsolute.held.id && !gTouchHistory.count && !gTrackpadButtons.held;
+                });
+                __atomic_add_fetch(&gPenSamples, 1u, __ATOMIC_RELAXED);
+                const bool first = tb710fu_nvt_pen_first(&gPenPositiveNs, sampleNs, pen.raw_pressure);
+                if (pen.raw_pressure) {
+                    const unsigned bin = tb710fu_nvt_pen_bin(pen.raw_pressure);
+                    __atomic_add_fetch(&gPenRaw[bin], 1u, __ATOMIC_RELAXED);
+                    if (first) __atomic_add_fetch(&gPenFirst[bin], 1u, __ATOMIC_RELAXED);
+                }
+                if (ready && pen_submit(1, pen.pressure > 0u, pen.btn1, pen.btn2,
+                                        pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y)) {
+                    if (!gPenActive) __atomic_add_fetch(&gPenApproaches, 1u, __ATOMIC_RELEASE);
+                    gPenActive = true;
+                    penLastNs = sampleNs;
+                    const uint32_t live = (uint32_t)gPenDelivery.last[1] | ((uint32_t)pen.battery << 8);
+                    __atomic_store_n(&gPenLive, live, __ATOMIC_RELEASE);
+                }
+                __atomic_store_n(&gPenLastSampleNs, sampleNs, __ATOMIC_RELEASE);
+            } else if (state == 1 && pen.kind == TB710FU_NVT_PEN_OUT_OF_RANGE) {
+                // Format 01 can carry a tip release without a new position.
+                // Leave both the 40 ms proximity and palm deadlines untouched.
+                gPenPositiveNs = 0;
+                if (gPenActive) {
+                    __atomic_add_fetch(&gPenSwitchOnly, 1u, __ATOMIC_RELAXED);
+                    if (pen.btn1 || pen.btn2)
+                        __atomic_add_fetch(&gPenSwitchHeld, 1u, __ATOMIC_RELAXED);
+                    (void)tb710fu_hid_pen_switches(&gPenDelivery, pen.btn1, pen.btn2,
+                                                   pen_write, nullptr);
+                }
+            } else if (pen.kind == TB710FU_NVT_PEN_ABSENT) {
+                penDetectNs = 0;
+                pen_leave();
+            } else if (pen.format_id == 0xf0u || pen.format_id == 0xf1u) {
+                __atomic_add_fetch(&gPenMetadata, 1u, __ATOMIC_RELAXED);
+            } else if (pen.format_id != 0u || gPenActive) {
+                __atomic_add_fetch(&gPenInvalid, 1u, __ATOMIC_RELAXED);
+            }
         }
-        if (penNotification) {
-            // No finger sample on this page. Preserve any current touch until
-            // the next point frame instead of synthesizing a lift.
-            IOSleep(8);
-            continue;
-        }
+        palm.update(palm.lastSampleNs ? now_ns() : 0, gPenActive);
+        count = (int)palm.filter(rawPoints, (unsigned)count);
         if (count > 0) {
             const uint64_t contactTime = mach_absolute_time();
             __atomic_store_n(&gTouchLastMach, contactTime, __ATOMIC_RELAXED);
-            if (!gPrevTouchCount) tb710fu_interaction_started(contactTime);
+            if (!hadFingers) tb710fu_interaction_started(contactTime);
             __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastY, (uint32_t)rawPoints[0].y, __ATOMIC_RELAXED);
@@ -3332,6 +3476,7 @@ void touch_loop(void)
             }
         }
 
+        hadFingers = count > 0;
         const int clampedCount = count > (int)TB710FU_TRACK_SLOTS ? (int)TB710FU_TRACK_SLOTS : count;
         for (i = 0; i < clampedCount; ++i) {
             points[i].id = rawPoints[i].id;
@@ -3340,53 +3485,9 @@ void touch_loop(void)
             points[i].pressure = 1;
         }
         touch_dispatch_frame(points, clampedCount);
-
-        /* Keep mouse button sequencing independent of native multitouch.
-         * Lifting one finger must not suppress the others or the final up. */
-        if (waitForLift) {
-            waitForLift = clampedCount != 0;
-        } else if (pointerId != 0u) {
-            int slot = -1;
-            for (i = 0; i < clampedCount; ++i) {
-                if (rawPoints[i].id == pointerId) {
-                    slot = i;
-                    break;
-                }
-            }
-            if (slot < 0) {
-                pointer_submit(0, pointerX, pointerY);
-                pointerId = 0u;
-                waitForLift = (clampedCount != 0);
-            } else {
-                const uint16_t px = (uint16_t)(((uint32_t)rawPoints[slot].x * TB710FU_HID_POINTER_MAX) /
-                                               TB710FU_HID_TOUCH_LOGICAL_X);
-                const uint16_t py = (uint16_t)(((uint32_t)rawPoints[slot].y * TB710FU_HID_POINTER_MAX) /
-                                               TB710FU_HID_TOUCH_LOGICAL_Y);
-                if (px != pointerX || py != pointerY) {
-                    const uint64_t pNow = mach_absolute_time();
-                    const uint64_t pPace = dynamic_touch_pace_ticks();
-                    if (gPointerPacing.due(pNow, pPace)) {
-                        pointerX = px;
-                        pointerY = py;
-                        pointer_submit(1, pointerX, pointerY);
-                        gPointerPacing.sent(pNow, pPace, false);
-                    }
-                }
-            }
-        } else if (clampedCount > 0 && gPointerDevice && gPointerVtableReady && gPointerReport) {
-            const uint16_t px = (uint16_t)(((uint32_t)rawPoints[0].x * TB710FU_HID_POINTER_MAX) /
-                                           TB710FU_HID_TOUCH_LOGICAL_X);
-            const uint16_t py = (uint16_t)(((uint32_t)rawPoints[0].y * TB710FU_HID_POINTER_MAX) /
-                                           TB710FU_HID_TOUCH_LOGICAL_Y);
-            pointerX = px;
-            pointerY = py;
-            /* Place cursor first, then assert button 1 after 1 ms so WindowServer
-             * keeps move and click distinct. */
-            pointer_submit(0, pointerX, pointerY);
-            IOSleep(1);
-            pointer_submit(1, pointerX, pointerY);
-            gPointerPacing.sent(mach_absolute_time(), dynamic_touch_pace_ticks(), true);
-            pointerId = rawPoints[0].id;
+        if (gBuf && opd2515_touch::gestureNeedsTick(gBuf->gesture)) {
+            apply_gesture_output(opd2515_touch::processGestureTick(
+                gBuf->gesture, (uint32_t)(now_ns() / 1000000ull)));
         }
 
         frames++;
@@ -3401,29 +3502,28 @@ void touch_loop(void)
                         reportBuf[3], reportBuf[4], reportBuf[5]);
         }
         const uint64_t now = mach_absolute_time();
-        const bool irqActive = (__atomic_load_n(&gTouchIrqAttached, __ATOMIC_ACQUIRE) == 1u &&
-                                __atomic_load_n(&gTouchIrqCount, __ATOMIC_ACQUIRE) > 0u);
-        if (count > 0) {
+        unsigned waitMs;
+        if (count > 0 || gPenActive || palm.pendingHandoff) {
             lastContact = now;
-            if (irqActive) {
-                touch_wait_next_frame(8u, irqGenBefore);
-            } else {
-                IOSleep(5);
-            }
-        } else if (irqActive) {
-            // Hardware GPIO162 IRQ wakes immediately on next touch; long timeout cuts idle SPI polling ~16x.
-            const bool warm = lastContact && (now - lastContact < warmPollTicks);
-            touch_wait_next_frame(warm ? 20u : 250u, irqGenBefore);
+            waitMs = gPenActive || palm.pendingHandoff ? 2u : 5u;
         } else {
-            // A following tap can arrive before the next display frame. Return to the
-            // ordinary idle poll after the gesture burst ends, and back off deeply when dark.
-            if (tb710fu_backlight_is_off()) {
-                IOSleep(250);
-            } else {
-                IOSleep(lastContact && now - lastContact < warmPollTicks ? 8 : 24);
-            }
+            // Use IRQ arrival to shorten the wait, not as proof future IRQs
+            // will arrive. Bound the lit fallback after controller reset.
+            const bool ticking = gBuf && opd2515_touch::gestureNeedsTick(gBuf->gesture);
+            const bool warm = lastContact && now - lastContact < warmPollTicks;
+            waitMs = ticking || warm ? 8u : (tb710fu_backlight_is_off() ? 250u : 16u);
         }
+        if (penDetectNs && now_ns() - penDetectNs >= 16000000ull) penDetectNs = 0;
+        pollSleep(waitMs, &irqGenBefore);
     }
+    for (unsigned i = 0; i < 3 && gAbsolute.held.id; ++i)
+        gAbsolute.release(false, pointer_submit);
+    if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
+    if (gTouchHistory.count) touch_cancel_all();
+    // Once this worker stops there is no next poll to retry a refused up.
+    for (unsigned i = 0; i < 3 && gPenActive; ++i) pen_leave();
+    __atomic_store_n(&gPenHidReady, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
     TB710FU_LOG("touch: loop ended\n");
     thread_terminate(current_thread());
 }
@@ -3542,39 +3642,33 @@ void touch_start(void)
     if (gPenDevice) {
         if (start_hid_device(gPenDevice, "TB710FU Stylus")) {
             gPenReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_PEN_BYTES, kIODirectionNone);
-            memset(gLastPen, 0, sizeof(gLastPen));
-            gPenReportSent = false;
+            gPenDelivery = {};
             gPenActive = false;
-            TB710FU_LOG("touch: stylus HID device ready (%p)\n", (void *)gPenDevice);
+            if (gPenReport) {
+                __atomic_store_n(&gPenHidReady, 1u, __ATOMIC_RELEASE);
+                TB710FU_LOG("touch: stylus HID device ready (%p)\n", (void *)gPenDevice);
+            } else {
+                TB710FU_LOG("touch: stylus HID report allocation failed\n");
+            }
         } else {
             gPenDevice->release();
             gPenDevice = nullptr;
         }
     }
 
-    /* Optional absolute mouse pointer fallback (off by default on macOS 27.3 so
-     * native IOHIDEventDriver touchscreen does not show a mouse cursor; pass
-     * tb710fu-touch-pointer=1 to re-enable pointer emulation). */
+    // The original boot argument requested simultaneous native and pointer
+    // events. Preserve that start mode while allowing normal runtime changes.
     int enablePointer = 0;
     PE_parse_boot_argn("tb710fu-touch-pointer", &enablePointer, sizeof(enablePointer));
-    if (enablePointer != 0) {
-        gPointerDevice = create_hid_device("TB710FU Pointer", 0x01u, 0x02u, 0x17EFu, 0x0003u,
-                                           gBuf->pointerVtable, kHidPointer);
-        if (gPointerDevice) {
-            if (start_hid_device(gPointerDevice, "TB710FU Pointer")) {
-                gPointerReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POINTER_BYTES,
-                                                                        kIODirectionNone);
-                memset(gLastPointer, 0, sizeof(gLastPointer));
-                gPointerReportSent = false;
-            } else {
-                gPointerDevice->release();
-                gPointerDevice = nullptr;
-            }
-        }
+    if (enablePointer && ensure_pointer()) {
+        gTouchActiveMode = opd2515_touch::kModeBoth;
+        __atomic_store_n(&gPublishedMode, (uint64_t(gTouchModeSeq) << 32) | gTouchActiveMode,
+                         __ATOMIC_RELEASE);
     }
 
-    gBuf->activeCfg = opd2515_touch::defaultGestureConfig();
-    gBuf->gesture.cfg = gBuf->activeCfg;
+    if (!gTouchCfgLock) gTouchCfgLock = IOLockAlloc();
+    gBuf->requested = {opd2515_touch::defaultGestureConfig(), gTouchActiveMode, gTouchModeSeq};
+    gBuf->gesture.cfg = gBuf->requested.cfg;
     gTouchAppliedCfgSeq = __atomic_load_n(&gTouchCfgSeq, __ATOMIC_ACQUIRE);
     // Start the queue before publishing its control endpoint. A missing
     // worker must never acknowledge a keyboard update it cannot deliver.
@@ -3634,11 +3728,11 @@ void touch_start(void)
     tb710fu_tracker_init(&gTracker, (int32_t)TB710FU_HID_TOUCH_LOGICAL_X,
                          (int32_t)TB710FU_HID_TOUCH_LOGICAL_Y);
     memset(gLastTouch, 0, sizeof(gLastTouch));
-    gPrevTouchCount = 0u;
+    gTouchHistory = {};
     gTouchReportSent = false;
     /* One empty report so the system knows the digitizer is live before the
      * first finger arrives. */
-    touch_submit(nullptr, 0);
+    touch_cancel_all();
 
     if (kernel_thread_start(touch_thread_entry, nullptr, &gTouchThread) != KERN_SUCCESS) {
         TB710FU_LOG("touch: frame thread did not start\n");
@@ -4715,7 +4809,9 @@ extern "C" void tb710fu_pen_set(int enabled)
 {
     const int val = enabled ? 1 : 0;
     const int prev = __atomic_exchange_n(&gPenEnabled, val, __ATOMIC_ACQ_REL);
-    if (prev != val) __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
+    if (prev != val || (!__atomic_load_n(&gPenCmdPending, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gPenLastCmdRc, __ATOMIC_ACQUIRE) != TB710FU_NVT_OK))
+        apply_pen_mode();
     if (!val) {
         tb710fu_pen_pairing_set(0);
         tb710fu_pen_dock_off();
@@ -4733,6 +4829,102 @@ extern "C" void tb710fu_pen_pairing_set(int searching)
     const uint64_t until = searching && tb710fu_pen_get() && !tb710fu_backlight_is_off()
                          ? now_ns() + 30000000000ull : 0;
     __atomic_store_n(&gPenPairUntilNs, until, __ATOMIC_RELEASE);
+}
+
+extern "C" size_t tb710fu_touch_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    const uint64_t mode = __atomic_load_n(&gPublishedMode, __ATOMIC_ACQUIRE);
+    const int n = snprintf(dst, capacity,
+        "mode=%u seq=%u frames=%u contacts=%u delivered=%u direct_peak=%u key_peak=%u "
+        "cancelled=%u hid_failures=%u pad_failures=%u pad_releases=%u toggles=%u last_toggle_us=%u "
+        "pointer_reports=%u pointer_failures=%u",
+        uint32_t(mode), uint32_t(mode >> 32),
+        __atomic_load_n(&gTouchFrames, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchContacts, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchActiveReports, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDirectPeak, __ATOMIC_RELAXED),
+        __atomic_load_n(&gKeyPeak, __ATOMIC_RELAXED),
+        __atomic_load_n(&gCancelled, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchReportFailures, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTrackpadFailures, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTrackpadReleases, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchHotSwitches, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchSwitchUs, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPointerReports, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPointerFailures, __ATOMIC_RELAXED));
+    return n <= 0 ? 0 : size_t(n) < capacity ? size_t(n) : capacity - 1;
+}
+
+extern "C" size_t tb710fu_pen_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    const int enabled = tb710fu_pen_get();
+    const unsigned pending = __atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE) ||
+                             __atomic_load_n(&gPenCmdPending, __ATOMIC_ACQUIRE);
+    const int rc = pending ? -1 : __atomic_load_n(&gPenLastCmdRc, __ATOMIC_ACQUIRE);
+    const int ack = rc == -1 ? -1 : (rc == TB710FU_NVT_OK ? 1 : 0);
+    const uint64_t last = __atomic_load_n(&gPenLastSampleNs, __ATOMIC_ACQUIRE);
+    const uint32_t live = __atomic_load_n(&gPenLive, __ATOMIC_ACQUIRE);
+    const uint64_t now = now_ns();
+    const long long ageMs = last && now >= last ? (long long)((now - last) / 1000000ull) : -1;
+    int hallAgeMs = -1;
+    const int hallMask = tb710fu_pen_hall_status(now / 1000000ull, &hallAgeMs);
+    char battery[8] = "unknown";
+    const unsigned level = (live >> 8) & 0xffu;
+    const bool known = enabled && (live & 0x10u) && level && level <= 100u &&
+                       last && now >= last && now - last < TB710FU_NVT_PEN_TAIL_NS;
+    if (known) snprintf(battery, sizeof(battery), "%u", level);
+    const int length = snprintf(dst, capacity,
+        "enabled=%d ack=%d rc=%d pending=%u attempts=%u touch_ready=%u fw=%u hid_ready=%u "
+        "samples=%u frames=%u in_range=%u tip=%u buttons=%u battery=%s battery_source=%s "
+        "charging=unknown age_ms=%lld mode_event=%d mode_frames=%u metadata=%u invalid=%u "
+        "tails=%u hid_errors=%u touch_errors=%u tip_down=%u tip_up=%u light_down=%u "
+        "hall_mask=%d hall_age_ms=%d "
+        "raw_64=%u raw_128=%u raw_256=%u raw_512=%u raw_8191=%u raw_over=%u "
+        "first_64=%u first_128=%u first_256=%u first_512=%u first_8191=%u first_over=%u "
+        "peak_64=%u peak_128=%u peak_256=%u peak_512=%u peak_8191=%u peak_over=%u "
+        "zero_active=%u zero_buttons=%u",
+        enabled, ack, rc, pending,
+        __atomic_load_n(&gPenAttempts, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchReady, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenHidReady, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gPenSamples, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFrames, __ATOMIC_RELAXED),
+        (live >> 4) & 1u, live & 1u, (live >> 1) & 3u, battery, known ? "nvt" : "unknown",
+        ageMs, __atomic_load_n(&gPenModeEvent, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenModeFrames, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenMetadata, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenInvalid, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenTailReleases, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenHidErrors, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTouchErrors, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenTipDown, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenTipUp, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenLightDown, __ATOMIC_RELAXED), hallMask, hallAgeMs,
+        __atomic_load_n(&gPenRaw[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenRaw[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenRaw[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenRaw[3], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenRaw[4], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenRaw[5], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFirst[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFirst[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFirst[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFirst[3], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFirst[4], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenFirst[5], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenNativePeaks[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenNativePeaks[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenNativePeaks[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenNativePeaks[3], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenNativePeaks[4], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenNativePeaks[5], __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenSwitchOnly, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenSwitchHeld, __ATOMIC_RELAXED));
+    if (length < 0) { dst[0] = '\0'; return 0; }
+    return (size_t)length < capacity ? (size_t)length : capacity - 1u;
 }
 
 extern "C" int tb710fu_pogo_get(void)
