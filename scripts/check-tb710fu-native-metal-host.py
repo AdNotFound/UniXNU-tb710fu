@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,12 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("build/tb710fu-native-metal-v2"))
     ap.add_argument("--framework", type=Path, default=Path(".work/UniXNU"))
     ap.add_argument("--mesa-src", type=Path, default=Path(".work/mesa-src"))
+    ap.add_argument("--cffdump", type=Path, help="Mesa cffdump for the ten PM4 packet comparisons")
     args = ap.parse_args()
+    if args.cffdump is not None:
+        args.cffdump = args.cffdump.resolve()
+        if not args.cffdump.is_file() or not os.access(args.cffdump, os.X_OK):
+            ap.error("--cffdump must point to an executable file")
     if sys.platform != "darwin":
         ap.error("The Objective-C runtime, CoreImage and Metal compiler require macOS")
     work = args.work.resolve()
@@ -46,20 +52,27 @@ def main():
     for key, tool in (("CC", "clang"), ("CXX", "clang++"), ("OBJC", "clang")):
         env[key] = subprocess.check_output(["xcrun", "-f", tool], text=True).strip()
 
-    def run(*command):
+    def run(*command, cwd=source):
         print("+", *command, flush=True)
-        subprocess.run(command, cwd=source, check=True, env=env)
+        subprocess.run(command, cwd=cwd, check=True, env=env)
 
     # The device libraries are arm64e. Rebuild the same compiler-only subset
     # for the host architecture without reconfiguring the production tree.
     with tempfile.TemporaryDirectory(dir=work, prefix="host-") as tmp:
         env["CARGO_TARGET_DIR"] = str(Path(tmp) / "cargo")
         run("cargo", "test", "--locked", "--workspace", "--features", "native-metal-v2-ffi/host-mock")
-        # The pinned runner also requires an external golden decoder at a
-        # Linux-only path. Run the same sanitizer binaries on a plain Mac.
         cpp = runpy.run_path(str(source / "tools/run_cpp_tests.py"))
-        if cpp["GOLDEN_CFFDUMP"].is_file():
-            run(sys.executable, "tools/run_cpp_tests.py")
+        decoder = args.cffdump or cpp["GOLDEN_CFFDUMP"]
+        if decoder.is_file():
+            # Keep test fixtures outside the production source and its receipt.
+            cases = Path(tmp) / "packets"
+            for folder in ("cpp/pm4-a740", "cpp/compiler-shim", "schema"):
+                shutil.copytree(source / folder, cases / folder)
+            (cases / "tools").mkdir()
+            shutil.copy2(source / "tools/run_cpp_tests.py", cases / "tools")
+            subprocess.run(["git", "apply", "--no-index", ROOT / "tests/tb710fu-metal-pm4-fixtures.patch"],
+                           cwd=cases, env={**env, "GIT_CEILING_DIRECTORIES": tmp}, check=True)
+            run(sys.executable, "tools/run_cpp_tests.py", "--cffdump", decoder, cwd=cases)
         else:
             pm4 = Path("cpp/pm4-a740")
             binary = Path(tmp) / "pm4_a740_test"

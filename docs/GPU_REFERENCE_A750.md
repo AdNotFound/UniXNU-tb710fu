@@ -22,6 +22,14 @@ three Python hash seeds and builds separate host libraries for AIR. A
 missing external cffdump decoder is reported separately. PM4 emission and
 compiler shim tests still run under ASan and UBSan.
 
+Pass `--cffdump /absolute/path/to/cffdump` to the host script to decode
+all ten synthetic command streams with Mesa. An explicit missing decoder
+fails the check. Only the temporary test copy uses the PM4 fixture patch.
+The 32-byte copy exercises `CP_MEMCPY` and a second, shorter copy exercises
+`CP_MEM_TO_MEM`. A shader-only barrier and a barrier with a pending CP
+write cover `CACHE_CLEAN` and `CACHE_FLUSH7`. The UBWC test requests GMEM
+for its load/store pass without overriding the other tests or device policy.
+
 The debug optimization applies only to `metal-plan`. The AIR function cache
 clones the binning shader and its attempted flag together under the source
 lock. The device-aware scheduled present policy remains unchanged.
