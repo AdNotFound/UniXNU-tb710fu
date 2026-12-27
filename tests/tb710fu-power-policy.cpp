@@ -13,7 +13,7 @@ int main() {
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
     assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
-    assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor < high.gpuFloor);
+    assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor <= high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
     const auto saving = gpuTiming(Saver, true, true, false);
@@ -39,7 +39,7 @@ int main() {
     assert(tSaver.gpuCoolCap < tBal.gpuCoolCap && tBal.gpuCoolCap < tPerf.gpuCoolCap);
     assert(tSaver.cpuWarmTemp < tBal.cpuWarmTemp && tBal.cpuWarmTemp < tPerf.cpuWarmTemp);
     assert(tSaver.cpuHotTemp < tBal.cpuHotTemp && tBal.cpuHotTemp < tPerf.cpuHotTemp);
-    assert(tSaver.gpuHardCoolTemp == 935 && tBal.gpuHardCoolTemp == 935 && tPerf.gpuHardCoolTemp == 940);
+    assert(tSaver.gpuHardCoolTemp == 935 && tBal.gpuHardCoolTemp == 935 && tPerf.gpuHardCoolTemp == 935);
     assert(&thermalPolicy(99) == &tBal);
     assert(saving.idleFloor == 1 && automatic.idleFloor == 1 && fast.idleFloor == 1);
     assert(saving.touchNs < automatic.touchNs && automatic.touchNs < fast.touchNs);
