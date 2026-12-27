@@ -53,9 +53,25 @@ def main():
     # The device libraries are arm64e. Rebuild the same compiler-only subset
     # for the host architecture without reconfiguring the production tree.
     with tempfile.TemporaryDirectory(dir=work, prefix="host-") as tmp:
-        env.setdefault("CARGO_TARGET_DIR", str(Path(tmp) / "cargo"))
+        env["CARGO_TARGET_DIR"] = str(Path(tmp) / "cargo")
         run("cargo", "test", "--locked", "--workspace", "--features", "native-metal-v2-ffi/host-mock")
-        run(sys.executable, "tools/run_cpp_tests.py")
+        # The pinned runner also requires an external golden decoder at a
+        # Linux-only path. Run the same sanitizer binaries on a plain Mac.
+        cpp = runpy.run_path(str(source / "tools/run_cpp_tests.py"))
+        if cpp["GOLDEN_CFFDUMP"].is_file():
+            run(sys.executable, "tools/run_cpp_tests.py")
+        else:
+            pm4 = Path("cpp/pm4-a740")
+            binary = Path(tmp) / "pm4_a740_test"
+            run(env["CXX"], "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-Wno-missing-field-initializers", "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer", "-Ischema/include", f"-I{pm4}/include",
+                f"-I{pm4}/third_party/mesa-registers/generated",
+                *sorted((source / pm4 / "src").glob("*.cpp")),
+                pm4 / "tests/pm4_a740_test.cpp", "-o", binary)
+            run(binary, *(Path(tmp) / f"case-{i}.rd" for i in range(10)))
+            cpp["run_compiler_shim_tests"](source)
+            print("SKIP external cffdump packet comparison (decoder unavailable)", flush=True)
         run(sys.executable, "tools/run_objc_tests.py")
         # Compare the generated code, not just two successful compiles. The
         # old set iteration order could change the final driver CDHash.
