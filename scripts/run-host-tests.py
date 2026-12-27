@@ -87,6 +87,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
+        "tb710fu_torch",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuTorchTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_pen_dock",
         "c++",
         ["tests/tb710fu_pen_dock.cpp"],

@@ -44,6 +44,7 @@
 #include "Tb710fuKeyboard.h"
 #include "Tb710fuVirtualKeyboard.h"
 #include "Tb710fuTouchRouting.h"
+#include "Tb710fuTorch.h"
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -164,6 +165,10 @@ Region gCoverPin;
 Region gFlashCh;
 int gFlashApid = -1;
 IOLock *gTorchLock = nullptr;
+tb710fu_torch::Gate gTorchGate = {};
+void torchPark(bool terminal);
+void torchResume();
+void torchExpire(bool sampled);
 Region gQupVote;
 IOLock *gQupVoteLock = nullptr;
 bool gUseGpioSpi = false;
@@ -613,6 +618,7 @@ volatile uint32_t gCoverCloses = 0u;
 volatile uint32_t gCoverOpens = 0u;
 volatile int32_t  gTorchMa = 0;
 volatile uint64_t gTorchDeadlineNs = 0u;
+bool gTorchBoardRestored;
 volatile int32_t  gDtwEnabled = 0;
 volatile int32_t  gNoSleepEnabled = 0;
 volatile uint32_t gDtwWakes = 0u;
@@ -3794,6 +3800,7 @@ void restoreStandby()
 {
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTorchBoardRestored, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
 }
@@ -3809,6 +3816,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
         kbd_set_sleeping(true);
+        torchPark(false);
         // Quiesce in the blocking PM callback, before masked standby entry.
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_pairing_set(0);
@@ -3821,6 +3829,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
         kbd_set_sleeping(false);
+        torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -3831,6 +3840,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
         kbd_set_sleeping(false);
+        torchResume();
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
@@ -4157,13 +4167,9 @@ void keys_loop(void)
             }
         }
 
-        /* Rear torch 60 s thermal/safety auto-off */
-        if (__atomic_load_n(&gTorchMa, __ATOMIC_RELAXED) > 0) {
+        {
             const uint64_t dl = __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_ACQUIRE);
-            if (dl != 0u && now >= dl) {
-                TB710FU_LOG("torch: 60s auto-off\n");
-                (void)tb710fu_torch_set_ma(0);
-            }
+            if (dl && now >= dl) torchExpire(keysSampled);
         }
 
         // A 100 ms dark wait could lose an entire press or miss two Hall
@@ -4175,6 +4181,8 @@ void keys_loop(void)
                                __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_ACQUIRE);
         IOSleep(keyActive ? TB710FU_KEY_POLL_MS : 2u * TB710FU_KEY_POLL_MS);
     }
+    __atomic_store_n(&gKeysReady, 0u, __ATOMIC_RELEASE);
+    torchPark(true);
     tb710fu_pen_dock_off();
     TB710FU_LOG("keys: loop ended\n");
     thread_terminate(current_thread());
@@ -4238,7 +4246,7 @@ void keys_start(void)
                 if (map_region(TB710FU_SPMI_CHNLS_BASE + (uint64_t)fApid * TB710FU_SPMI_CHNLS_STRIDE,
                                TB710FU_SPMI_CHNLS_STRIDE, gFlashCh)) {
                     gFlashApid = fApid;
-                    gTorchLock = IOLockAlloc();
+                    __atomic_store_n(&gTorchLock, IOLockAlloc(), __ATOMIC_RELEASE);
                     TB710FU_LOG("torch: PM8550 MVFLASH 4ch apid=%d ready\n", gFlashApid);
                 }
             } else {
@@ -4944,73 +4952,107 @@ extern "C" int tb710fu_pogo_attached_get(void)
     return (rd32(gPogoState.plugPin, 0x0004u) & 1u) == 0u ? 1 : 0;
 }
 
+extern "C" size_t tb710fu_torch_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    IOLock *lock = __atomic_load_n(&gTorchLock, __ATOMIC_ACQUIRE);
+    tb710fu_torch::Gate gate = {};
+    int ma = -1;
+    if (lock) {
+        IOLockLock(lock);
+        gate = gTorchGate;
+        ma = tb710fu_torch_get_ma();
+        IOLockUnlock(lock);
+    }
+    const bool worker = __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gStop, __ATOMIC_ACQUIRE);
+    const int target = tb710fu_torch::targetMa(gate, ma);
+    const int n = snprintf(dst, capacity,
+        "mapped=%d worker_ready=%d suspended=%d stopped=%d retry_off=%d known=%d request_ma=%d target_ma=%d",
+        lock && gFlashApid >= 0 && gFlashCh.va, worker, gate.suspended, gate.terminal,
+        gate.retryOff, target >= 0, ma, target);
+    if (n < 0) { dst[0] = '\0'; return 0; }
+    return (size_t)n < capacity ? (size_t)n : capacity - 1u;
+}
+
 extern "C" int tb710fu_torch_get_ma(void)
 {
     return (int)__atomic_load_n(&gTorchMa, __ATOMIC_ACQUIRE);
 }
 
+namespace {
+int torchApplyLocked(int ma)
+{
+    const uint64_t deadline = __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_RELAXED);
+    const auto result = tb710fu_torch::apply(ma, [](uint8_t reg, uint8_t *value) {
+        return tb710fu_spmi_read8(&gSpmi, gFlashApid, reg, value);
+    }, flash_spmi_write8);
+    if (result != tb710fu_torch::RetryOff) {
+        if (result != tb710fu_torch::Applied) ma = 0;
+        __atomic_store_n(&gTorchMa, ma, __ATOMIC_RELEASE);
+    }
+    const auto next = gTorchGate.after(result, ma, now_ns(), deadline, TB710FU_TORCH_AUTO_OFF_NS);
+    __atomic_store_n(&gTorchDeadlineNs, next, __ATOMIC_RELEASE);
+    return result == tb710fu_torch::Applied ? 0 : EIO;
+}
+
+void torchExpire(bool sampled)
+{
+    IOLock *lock = __atomic_load_n(&gTorchLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    const bool resumedBus = sampled && __atomic_load_n(&gTorchBoardRestored, __ATOMIC_ACQUIRE);
+    if (gTorchGate.expired(now_ns(), __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_RELAXED), resumedBus))
+        (void)torchApplyLocked(0);
+    IOLockUnlock(lock);
+}
+
+void torchPark(bool terminal)
+{
+    IOLock *lock = __atomic_load_n(&gTorchLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    __atomic_store_n(&gTorchBoardRestored, false, __ATOMIC_RELEASE);
+    gTorchGate.park(terminal);
+    // Include unconfirmed enables even when the last confirmed current was zero.
+    if (__atomic_load_n(&gTorchDeadlineNs, __ATOMIC_RELAXED)) {
+        unsigned attempts = 0;
+        while (attempts++ < 3u && torchApplyLocked(0) != 0) {}
+        if (gTorchGate.retryOff) TB710FU_LOG("torch: PMIC shutdown unconfirmed after retries\n");
+    }
+    IOLockUnlock(lock);
+}
+
+void torchResume()
+{
+    IOLock *lock = __atomic_load_n(&gTorchLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    gTorchGate.resume();
+    if (!gTorchGate.terminal && gTorchGate.retryOff) (void)torchApplyLocked(0);
+    IOLockUnlock(lock);
+}
+} // namespace
+
 extern "C" int tb710fu_torch_set_ma(int ma)
 {
-    if (gFlashApid < 0 || gFlashCh.va == 0 || !gTorchLock) return ENODEV;
+    IOLock *lock = __atomic_load_n(&gTorchLock, __ATOMIC_ACQUIRE);
+    if (!lock || gFlashApid < 0 || !gFlashCh.va) return ENODEV;
     if (ma < 0) ma = 0;
     if (ma > TB710FU_TORCH_MAX_MA) ma = TB710FU_TORCH_MAX_MA;
-
-    /* TB710FU rear flash uses channels 1 & 4 (0-based indices 0 and 3, mask 0x09)
-     * on PM8550 MVFLASH 4-ch (leds-qcom-flash.c mvflash_4ch_regs). */
-    constexpr uint8_t kChanMask = (1u << 0) | (1u << 3);
-    constexpr uint8_t kRegChanTimer0 = 0x3Eu;
-    constexpr uint8_t kRegITarget0   = 0x42u;
-    constexpr uint8_t kRegModuleEn   = 0x46u;
-    constexpr uint8_t kRegIRes       = 0x49u;
-    constexpr uint8_t kRegStrobe0    = 0x4Au;
-    constexpr uint8_t kRegChanEn     = 0x4Eu;
-
-    IOLockLock(gTorchLock);
-    uint8_t curChanEn = 0u;
-    (void)tb710fu_spmi_read8(&gSpmi, gFlashApid, kRegChanEn, &curChanEn);
-
-    /* Always turn off channels + module first before reconfiguring */
-    (void)flash_spmi_write8(kRegChanEn, (uint8_t)(curChanEn & ~kChanMask));
-    (void)flash_spmi_write8(kRegModuleEn, 0x00u);
-
-    if (ma == 0) {
-        __atomic_store_n(&gTorchMa, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&gTorchDeadlineNs, 0u, __ATOMIC_RELEASE);
-        IOLockUnlock(gTorchLock);
-        return 0;
-    }
-
-    /* Split total current across 2 channels with 5 mA/step torch resolution */
-    const uint32_t perChUa = ((uint32_t)ma * 1000u) / 2u + 1u;
-    uint8_t itarget = (perChUa > 5000u) ? (uint8_t)((perChUa / 5000u) - 1u) : 0u;
-    if (itarget > 0x7Fu) itarget = 0x7Fu;
-
-    uint8_t ires = 0u;
-    (void)tb710fu_spmi_read8(&gSpmi, gFlashApid, kRegIRes, &ires);
-    ires |= kChanMask; /* 1 = 5 mA/step torch mode on 4-ch MVFLASH */
-
-    int rc = 0;
-    rc |= flash_spmi_write8(kRegITarget0 + 0u, itarget);
-    rc |= flash_spmi_write8(kRegITarget0 + 3u, itarget);
-    rc |= flash_spmi_write8(kRegIRes, ires);
-    rc |= flash_spmi_write8(kRegChanTimer0 + 0u, 0x00u); /* disable flash timeout for torch */
-    rc |= flash_spmi_write8(kRegChanTimer0 + 3u, 0x00u);
-    rc |= flash_spmi_write8(kRegModuleEn, 0x80u);        /* MODULE_EN bit 7 */
-    rc |= flash_spmi_write8(kRegStrobe0 + 0u, 0x01u);    /* SW_STROBE | LEVEL | ACTIVE_HIGH */
-    rc |= flash_spmi_write8(kRegStrobe0 + 3u, 0x01u);
-    rc |= flash_spmi_write8(kRegChanEn, (uint8_t)(curChanEn | kChanMask));
-
-    if (rc == 0) {
-        __atomic_store_n(&gTorchMa, ma, __ATOMIC_RELEASE);
-        __atomic_store_n(&gTorchDeadlineNs, now_ns() + TB710FU_TORCH_AUTO_OFF_NS, __ATOMIC_RELEASE);
+    IOLockLock(lock);
+    const bool worker = __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gStop, __ATOMIC_ACQUIRE);
+    const uint64_t deadline = __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_RELAXED);
+    int result;
+    if (ma && !gTorchGate.permit(worker, now_ns(), deadline)) {
+        result = worker ? EBUSY : ENODEV;
+    } else if (!ma && (gTorchGate.suspended || gTorchGate.terminal)) {
+        result = deadline ? EBUSY : 0;
     } else {
-        (void)flash_spmi_write8(kRegChanEn, (uint8_t)(curChanEn & ~kChanMask));
-        (void)flash_spmi_write8(kRegModuleEn, 0x00u);
-        __atomic_store_n(&gTorchMa, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&gTorchDeadlineNs, 0u, __ATOMIC_RELEASE);
+        result = torchApplyLocked(ma);
     }
-    IOLockUnlock(gTorchLock);
-    return rc == 0 ? 0 : EIO;
+    IOLockUnlock(lock);
+    return result;
 }
 
 extern "C" void tb710fu_input_report(void)
@@ -5311,7 +5353,8 @@ extern "C" int tb710fu_input_start(void)
 extern "C" void tb710fu_input_stop(void)
 {
     __atomic_store_n(&tb710fu_wake_ready, 0u, __ATOMIC_RELEASE);
-    gStop = 1;
+    __atomic_store_n(&gStop, 1, __ATOMIC_RELEASE);
+    torchPark(true);
     tb710fu_pen_dock_suspend(1);
     if (gKbdQueueLock) {
         IOLockLock(gKbdQueueLock);
