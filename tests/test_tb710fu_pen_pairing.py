@@ -81,7 +81,7 @@ void tb710fu_nvt_pen_step(tb710fu_nvt_chip*, tb710fu_nvt_pen_cmd *cmd, uint64_t 
 """,
             driver[driver.index("volatile int32_t gPenEnabled"):driver.index("volatile uint32_t gPenHidReady")],
             driver[driver.index("void apply_pen_mode()"):driver.index("static int pen_write(")],
-            driver[driver.index('extern "C" int tb710fu_pen_get('):driver.index('extern "C" int tb710fu_pogo_get(')].replace('extern "C" ', ''),
+            driver[driver.index('extern "C" int tb710fu_pen_get('):driver.index('extern "C" size_t tb710fu_touch_status(')].replace('extern "C" ', ''),
             r"""
 void complete() {
     assert(gPenCommand.pending);
@@ -134,6 +134,8 @@ int main() {
         service_pen_pairing();
         complete();
         assert(!strcmp(events, "2"));
+        assert(uint8_t(gPenCommandStatus) == 2 && !(gPenCommandStatus & 0x100));
+        assert(int32_t(gPenCommandStatus >> 32) == (failStart ? TB710FU_NVT_ERR_TIMEOUT : 0));
         if (mode != 4) {
             ns = begin + 29999999999ull;
             service_pen_pairing();

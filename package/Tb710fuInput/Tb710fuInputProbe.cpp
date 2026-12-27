@@ -477,7 +477,9 @@ uint64_t gPenPairUntilNs;
 uint64_t gPenPairActiveUntilNs; // touch worker only
 tb710fu_nvt_pen_cmd gPenCommand = {};
 volatile uint32_t gPenCmdPending = 0u;
-volatile uint32_t gPenAttempts = 0u;
+// One reader snapshot: signed result (high word), attempts, opcode,
+// and pending flag. Keep support-setting retries independent of discovery.
+uint64_t gPenCommandStatus = (uint64_t(UINT32_MAX) << 32) | 0xffu;
 volatile uint32_t gPenHidReady = 0u;
 volatile uint32_t gPenLive = 0u; // low byte HID flags, next byte valid NT36532 battery reading
 volatile uint32_t gPenFrames = 0u;
@@ -1866,6 +1868,13 @@ void apply_pen_mode()
     __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
 }
 
+void publish_pen_command(int mode, unsigned attempts, int rc, bool pending)
+{
+    const uint64_t word = (uint64_t(uint32_t(rc)) << 32) | (uint64_t(attempts) << 16) |
+                          (pending ? 0x100u : 0u) | uint8_t(mode);
+    __atomic_store_n(&gPenCommandStatus, word, __ATOMIC_RELEASE);
+}
+
 void service_pen_pairing()
 {
     auto &cmd = gPenCommand;
@@ -1897,7 +1906,7 @@ void service_pen_pairing()
         __atomic_store_n(&gPenCmdPending, 1u, __ATOMIC_RELEASE);
     }
     tb710fu_nvt_pen_step(&gChip, &cmd, now);
-    __atomic_store_n(&gPenAttempts, cmd.attempts, __ATOMIC_RELAXED);
+    publish_pen_command(cmd.mode, cmd.attempts, cmd.rc, cmd.pending);
     if (cmd.rc == TB710FU_NVT_ERR_BUS && !gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
     if (cmd.pending) {
         cmd.due_ns = now_ns() + TB710FU_NVT_PEN_ACK_MS * 1000000ull;
@@ -3214,6 +3223,12 @@ void touch_loop(void)
                 pollSleep(40);
                 continue;
             }
+            // A DPR notification is neither a coordinate nor a lift. The
+            // controller may have left the other contact slots unchanged.
+            if (tb710fu_nvt_pen_notification(reportBuf, sizeof(reportBuf))) {
+                pollSleep(10);
+                continue;
+            }
             const int dtwCount = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
                                                            TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                                            dtwPts, TB710FU_NVT_MAX_CONTACTS);
@@ -3280,7 +3295,20 @@ void touch_loop(void)
         const uint32_t irqGenBefore = __atomic_load_n(&gTouchIrqWakeGen, __ATOMIC_ACQUIRE);
         // Leave the wake pending while the panel is dark, including double-tap polling.
         if (__atomic_exchange_n(&gTouchResume, 0u, __ATOMIC_ACQ_REL)) {
+            // A short sleep may never run the dark branch of this loop.
+            // Reset ownership before an old contact ID can be reused.
             resume = {1, 0u};
+            lastContact = penLastNs = penDetectNs = 0;
+            hadFingers = false;
+            palm = {};
+            pen_leave();
+            gAbsolute.release(false, pointer_submit);
+            if (gTouchHistory.count) touch_cancel_all();
+            if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
+            if (gBuf) {
+                opd2515_touch::resetGestureSession(gBuf->gesture);
+                gBuf->routing.reset(false);
+            }
             __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
         }
         struct tb710fu_nvt_point rawPoints[TB710FU_NVT_MAX_CONTACTS];
@@ -3360,6 +3388,7 @@ void touch_loop(void)
                     gPenPairActiveUntilNs = 0;
                     hadFingers = false;
                     resume.streak = 0u;
+                    publish_pen_command(-1, 0, TB710FU_NVT_ERR_FW, false);
                     __atomic_store_n(&gPenLastCmdRc, TB710FU_NVT_ERR_FW, __ATOMIC_RELEASE);
                     __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
                     lastRecoveryMach = now;
@@ -3522,12 +3551,14 @@ void touch_loop(void)
         if (penDetectNs && now_ns() - penDetectNs >= 16000000ull) penDetectNs = 0;
         pollSleep(waitMs, &irqGenBefore);
     }
-    for (unsigned i = 0; i < 3 && gAbsolute.held.id; ++i)
-        gAbsolute.release(false, pointer_submit);
-    if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
-    if (gTouchHistory.count) touch_cancel_all();
-    // Once this worker stops there is no next poll to retry a refused up.
-    for (unsigned i = 0; i < 3 && gPenActive; ++i) pen_leave();
+    // There is no next frame after shutdown to retry a rejected up.
+    for (unsigned i = 0; i < 3; ++i) {
+        if (gAbsolute.held.id) gAbsolute.release(false, pointer_submit);
+        if (gTrackpadButtons.held) trackpad_submit(0, 0, 0, 0, 0);
+        if (gTouchHistory.count) touch_cancel_all();
+        if (gPenActive) pen_leave();
+    }
+    if (penCmd.pending) publish_pen_command(penCmd.mode, penCmd.attempts, TB710FU_NVT_ERR_STATE, false);
     __atomic_store_n(&gPenHidReady, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
     TB710FU_LOG("touch: loop ended\n");
@@ -4868,9 +4899,12 @@ extern "C" size_t tb710fu_pen_status(char *dst, size_t capacity)
 {
     if (!dst || !capacity) return 0;
     const int enabled = tb710fu_pen_get();
-    const unsigned pending = __atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE) ||
-                             __atomic_load_n(&gPenCmdPending, __ATOMIC_ACQUIRE);
-    const int rc = pending ? -1 : __atomic_load_n(&gPenLastCmdRc, __ATOMIC_ACQUIRE);
+    const bool queued = __atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE);
+    const uint64_t command = __atomic_load_n(&gPenCommandStatus, __ATOMIC_ACQUIRE);
+    const unsigned pending = queued || (command & 0x100u);
+    const int rc = pending ? -1 : int32_t(command >> 32);
+    const int mode = queued ? enabled : int8_t(command);
+    const unsigned attempts = queued ? 0u : unsigned((command >> 16) & 0xffffu);
     const int ack = rc == -1 ? -1 : (rc == TB710FU_NVT_OK ? 1 : 0);
     const uint64_t last = __atomic_load_n(&gPenLastSampleNs, __ATOMIC_ACQUIRE);
     const uint32_t live = __atomic_load_n(&gPenLive, __ATOMIC_ACQUIRE);
@@ -4884,7 +4918,7 @@ extern "C" size_t tb710fu_pen_status(char *dst, size_t capacity)
                        last && now >= last && now - last < TB710FU_NVT_PEN_TAIL_NS;
     if (known) snprintf(battery, sizeof(battery), "%u", level);
     const int length = snprintf(dst, capacity,
-        "enabled=%d ack=%d rc=%d pending=%u attempts=%u touch_ready=%u fw=%u hid_ready=%u "
+        "enabled=%d ack=%d rc=%d pending=%u attempts=%u command=%d touch_ready=%u fw=%u hid_ready=%u "
         "samples=%u frames=%u in_range=%u tip=%u buttons=%u battery=%s battery_source=%s "
         "charging=unknown age_ms=%lld mode_event=%d mode_frames=%u metadata=%u invalid=%u "
         "tails=%u hid_errors=%u touch_errors=%u tip_down=%u tip_up=%u light_down=%u "
@@ -4894,7 +4928,7 @@ extern "C" size_t tb710fu_pen_status(char *dst, size_t capacity)
         "peak_64=%u peak_128=%u peak_256=%u peak_512=%u peak_8191=%u peak_over=%u "
         "zero_active=%u zero_buttons=%u",
         enabled, ack, rc, pending,
-        __atomic_load_n(&gPenAttempts, __ATOMIC_RELAXED),
+        attempts, mode,
         __atomic_load_n(&gTouchReady, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
         __atomic_load_n(&gPenHidReady, __ATOMIC_ACQUIRE),
