@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -45,7 +46,7 @@ SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
-    'Tb710fuPogoTrackpad.h', 'Tb710fuPogoLed.h', 'Tb710fuKeyboard.h',
+    'Tb710fuPogoTrackpad.h', 'Tb710fuPogoLed.h', 'Tb710fuKeyboard.h', 'Tb710fuVirtualKeyboard.h',
     'Opd2515KbdProto.h', 'Opd2515TouchProto.h', 'Opd2515TouchGesture.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]
@@ -162,6 +163,8 @@ def check_firmware(cc, image):
 def check_probe_contract():
     """Keep the IOKit report cache and runtime metaclass paths fail-closed."""
     text = PROBE.read_text()
+    kinds = re.findall(r'^\s+kHid\w+\s*=\s*(\d+),', text, re.M)
+    worker = text.split('bool virtualSubmit(', 1)[-1].split('thread_terminate(current_thread());', 1)[0]
     checks = {
         'metaclass_registration_status': ('if (status != kOSReturnSuccess)' in text and
                                            'if (!modHandle)' in text),
@@ -192,6 +195,17 @@ def check_probe_contract():
             'opd2515_touch::processGestureFrame(' in text and
             'touch_dispatch_frame(points, clampedCount)' in text and
             'kernel_thread_start(kbd_inject_thread_entry,' in text),
+        'independent_screen_keyboard': (
+            len(kinds) == len(set(kinds)) and 'kHidKeyboard = 3,' in text and
+            'kHidPogoTrackpad = 10,' in text and 'kHidVirtualKeyboard = 11,' in text and
+            'gBuf->virtualKeyboardVtable, kHidVirtualKeyboard' in text and
+            'descriptor = tb710fu_vk::descriptor;' in text and
+            'submit_report(gVirtualKeyboardDevice, gBuf->virtualKeyboardVtable' in worker and
+            'gVirtualKeyboardReport, report, length)' in worker and
+            'keyboard_submit(' not in worker and 'gKeyboardDevice' not in worker and
+            'kbd_enqueue_event(KbdAction::ConsumerTap, 0u, dec.consumerUsage)' in text and
+            'tb710fu_vk::consumerReport(item.usage, down);' in worker and
+            'kbdWatchdogCheckTimeout(' in worker and 'kbd_set_sleeping(true);' in text),
         'native_only_touch_publish': (
             'create_hid_device("TB710FU Touchscreen", 0x0Du, 0x04u, 0x17EFu, 0x0001u,' in text and
             'kHidTouch' in text and

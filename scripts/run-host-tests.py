@@ -87,6 +87,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
+        "tb710fu_virtual_keyboard",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuVirtualKeyboardTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_opd_touch",
         "c++",
         ["tests/tb710fu_opd_touch.cpp"],

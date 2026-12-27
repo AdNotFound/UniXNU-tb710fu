@@ -119,6 +119,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | Name | Type | Default | Layer | Diag | Driver | Description |
 |---|---|---|---|---|---|---|
 | `tb710fu-144hz` | `u32` | `1` | L1 | no | `GopDisplaySupport.cpp` | Enable 144 Hz HFP-DFPS display mode support. |
+| `tb710fu-accessibility-keys` | `u32` | `1` | L1 | no | `Tb710fuInput` | Hold both volume keys for Accessibility Shortcuts. Set to 0 to disable. |
 | `tb710fu-als` | `u32` | `0` | L1.5 | no | `Tb710fuSensors,Tb710fuAdsp,Tb710fuInput` | Enable STK6B9X ambient light sensor and CoreBrightness auto-brightness. |
 | `tb710fu-backlight` | `u32` | `0` | L1 | no | `GopDisplaySupport.cpp,Tb710fuInput` | Dual SY7758 panel backlight control mode (2 = active board profile). |
 | `tb710fu-bt-bdaddr` | `string` | *(unset)* | L1.5 | no | `Tb710fuBluetooth` | Override WCN7850 Bluetooth MAC address (XX:XX:XX:XX:XX:XX). |
