@@ -35,3 +35,4 @@
 0045-tb710fu-csops-entitlements-teamid.patch
 0046-tb710fu-edge-no-premature-ecore-spill.patch
 0047-tb710fu-disable-development-ubsan.patch
+0048-tb710fu-edge-apc1-cluster-pack.patch
