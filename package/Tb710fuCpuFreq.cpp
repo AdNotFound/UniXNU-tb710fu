@@ -1055,15 +1055,26 @@ void governorThread(void *, wait_result_t) {
         const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
         const int cpuTemp = readCpuTsensDeciC();
+        const int gpuTemp = tb710fu_a750_temp_deci_c();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
-        // Mode-aware SM8650 smooth linear thermal envelope driven by CPU TSENS
-        // (tsens0+tsens1), decoupled from GPU die temp:
-        // Saver: 78..87C, Balanced: 84..92C, Performance: 86..94C.
-        static constexpr uint32_t kHotCapKHz[kDomains] = {
-            1689600u, 2515200u, 2803200u, 2515200u
+        // Mode- and workload-aware SM8650 smooth linear thermal envelope:
+        // Pure CPU loads (e.g. Geekbench 7, gpuTemp < 74 C) keep the full 90..94 C
+        // envelope; sustained 3D gaming (gpuTemp >= 74 C heating the shared die)
+        // engages an anti-LMh efficiency knee (85..93 C) trimming shared-APC1 d1
+        // first and holding X4 at 2688 MHz so Qualcomm's 95 C 1939 MHz LMh cliff
+        // never fires.
+        const bool hotGaming = (mode == TbPower::Performance) && (gpuTemp >= 740);
+        const int effWarmTemp = hotGaming ? 890 : thermalPol.cpuWarmTemp;
+        const int effHotTemp = hotGaming ? 930 : thermalPol.cpuHotTemp;
+        static constexpr uint32_t kHotCapCpuKHz[kDomains] = {
+            1689600u, 2515200u, 2803200u, 2630400u
         };
+        static constexpr uint32_t kHotCapGameKHz[kDomains] = {
+            1459200u, 2188800u, 2688000u, 2630400u
+        };
+        const uint32_t *kHotCapKHz = hotGaming ? kHotCapGameKHz : kHotCapCpuKHz;
         const uint32_t thermalTaperPm =
-            computeCpuThermalTaperPm(cpuTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
+            computeCpuThermalTaperPm(cpuTemp, effWarmTemp, effHotTemp);
         const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
         IOLockLock(gLock);
@@ -1252,7 +1263,8 @@ void governorThread(void *, wait_result_t) {
                     if (wantL3 > offL3) wantL3 = offL3;
                 }
                 if (thermalTaperPm >= 750u) {
-                    const unsigned thermL3 = (gL3Levels.count - 1) * 90u / 100u;
+                    const unsigned thermL3Pct = hotGaming ? 85u : 90u;
+                    const unsigned thermL3 = (gL3Levels.count - 1) * thermL3Pct / 100u;
                     if (wantL3 > thermL3) wantL3 = thermL3;
                 }
                 if (wantL3 > curL3) {
@@ -1338,7 +1350,7 @@ void governorThread(void *, wait_result_t) {
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
                 if (screenOff && wantDdr > 2u) wantDdr = 2u;
-                if (thermalTaperPm >= 875u && wantDdr > 8u) {
+                if (thermalTaperPm >= (hotGaming ? 800u : 875u) && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous

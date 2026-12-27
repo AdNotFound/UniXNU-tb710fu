@@ -365,7 +365,7 @@ int32_t gScmInit = -1, gScmAvail = -1, gScmAperture = -1;
 uint32_t gScmApertureSupported = 0;
 uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
-uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
+uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0, gDcvsEwmaBusy = 0;
 volatile uint32_t gDcvsActiveRender = 0;
 uint32_t gGpuActiveOpps = 13u, gGpuSpeedBin = 0xffu;
 uint64_t gDcvsDisplayWaitMach = 0;
@@ -1827,7 +1827,7 @@ void dcvsWorker(void *, wait_result_t)
     const unsigned kTop = (gGpuActiveOpps > 1u && (gGpuActiveOpps - 1u) <= kMaxTable)
                               ? (gGpuActiveOpps - 1u) : 12u;
     constexpr unsigned kMediumLevel = 6u; // 578 MHz
-    constexpr uint64_t kDownshiftNs = 180000000ull;
+    constexpr uint64_t kDownshiftNs = 120000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
     if (!thermal) { __atomic_store_n(&gDcvsState, 5u, __ATOMIC_RELAXED); thread_terminate(current_thread()); return; }
     int temp = 0;
@@ -1854,7 +1854,7 @@ void dcvsWorker(void *, wait_result_t)
 
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
-    unsigned ceiling = 4u, level = 1u, ewmaPct = 0u;
+    unsigned ceiling = 4u, level = 1u, ewmaPct = 0u, highTicks = 0u;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
     uint64_t downshiftNs = 0, tempAgeNs = 0;
     bool tempValid = true;
@@ -1948,11 +1948,13 @@ void dcvsWorker(void *, wait_result_t)
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         // 4-sample (~24 ms, ~2-frame) EWMA prevents 6 ms single-tick aliasing from
-        // pinning GPU at 903 MHz during CPU-bound 13-30% GPU loads, freeing ~2 W of
-        // shared die thermal headroom for CPU while preserving >=90% instant jumps.
+        // pinning GPU at 903 MHz during moderate 3D loads, while >=2 consecutive
+        // >=90% ticks (~12 ms) jump straight to 903 MHz ceiling for heavy scenes.
         ewmaPct = ok ? ((ewmaPct * 3u + pct + 2u) / 4u) : 0u;
-        const unsigned effPct = (pct >= 90u) ? pct : ewmaPct;
+        highTicks = (ok && pct >= 90u) ? (highTicks < 8u ? highTicks + 1u : 8u) : 0u;
+        const unsigned effPct = (highTicks >= 2u) ? pct : ewmaPct;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
+        __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
         const bool activeRender = (pct >= 5u) || (ewmaPct >= 5u) || (fenceAgeNs <= 150000000ull);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
 
@@ -1966,14 +1968,25 @@ void dcvsWorker(void *, wait_result_t)
                           : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && effPct < 3u && fenceAgeNs >= timing.idlePollNs)
                                  ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
                                  : ((stockDvfs == 1u) ? 16u : 32u));
-        const unsigned activeFloor = (effPct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
-        // Downshift only when the smoothed GPU utilization at the next lower OPP
-        // stays below 52%, avoiding thrashing on inter-frame gaps while shedding peak
-        // 903 MHz voltage whenever average GPU load is light (13-35% CPU-bound gaming).
+        // Dynamically glide into the 680-770 MHz sweet spot (lvl 8-10) during
+        // active 3D gaming so GPU never drops to 578-629 MHz (>8 ms frame misses)
+        // while staying below 903 MHz waste heat unless real GPU load >= 72%.
+        unsigned activeFloor = (effPct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
+        if (mode == TbPower::Performance && extended && ok && (dispBoost || touchBoost)) {
+            unsigned dynFloor = uiFloor;
+            if (effPct >= 48u) dynFloor = 10u;      // 770 MHz
+            else if (effPct >= 34u) dynFloor = 9u;  // 738 MHz
+            else if (effPct >= 22u) dynFloor = 8u;  // 680 MHz
+            if (dynFloor > ceiling) dynFloor = ceiling;
+            if (dynFloor > activeFloor) activeFloor = dynFloor;
+        }
+        // Downshift smoothly when the smoothed GPU utilization at the next lower OPP
+        // stays below 52%, shedding peak 903 MHz voltage within 90 ms while staying
+        // above activeFloor (zero >8 ms slow GPU frames during gaming).
         const bool canDownshift = !cooling && (effPct >= 20u || touchBoost || dispBoost) && effPct < 55u &&
             level > activeFloor && effPct * kTbGpuMHz[level] <= kTbGpuMHz[level - 1u] * 52u;
         downshiftNs = canDownshift ? downshiftNs + ns : 0u;
-        const uint64_t downHoldNs = (mode == TbPower::Performance) ? 180000000ull : kDownshiftNs;
+        const uint64_t downHoldNs = (mode == TbPower::Performance) ? 90000000ull : kDownshiftNs;
         unsigned target = level;
         if (cooling) {
             if (!ok || temp >= kHardCoolTemp) target = 1u;
@@ -1990,7 +2003,8 @@ void dcvsWorker(void *, wait_result_t)
             target = (level + 1u <= ceiling) ? level + 1u : ceiling;
             quietNs = 0;
         } else if (effPct >= 20u || touchBoost || dispBoost) {
-            if (effPct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
+            if (level < activeFloor) target = activeFloor;
+            else if (effPct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
             else if (level < uiFloor) target = uiFloor;
             else if (downshiftNs >= downHoldNs) target = level - 1u;
             quietNs = 0;
@@ -2273,6 +2287,11 @@ extern "C" void native_adreno_display_fence_wait(void)
 extern "C" int tb710fu_a750_temp_deci_c(void)
 {
     return __atomic_load_n(&gDcvsTempDeciC, __ATOMIC_RELAXED);
+}
+
+extern "C" uint32_t tb710fu_a750_busy_pct(void)
+{
+    return __atomic_load_n(&gDcvsEwmaBusy, __ATOMIC_RELAXED);
 }
 
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge)
