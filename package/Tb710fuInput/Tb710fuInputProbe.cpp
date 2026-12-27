@@ -2908,21 +2908,11 @@ bool virtualSubmit(const uint8_t *report, unsigned length)
 void kbd_inject_thread_entry(void *, wait_result_t)
 {
     using namespace opd2515_kbd;
-    KbdWatchdogState state = {};
-    bool retryKeys = false, retryConsumer = false;
+    tb710fu_vk::Delivery delivery = {};
+    auto &state = delivery.state;
     auto publishState = [&]() {
-        uint8_t report[9];
-        tb710fu_vk::keyReport(state.activeMods, state.activeKeys, report);
-        retryKeys = !virtualSubmit(report, sizeof report);
-        if (!retryKeys) {
-            const uint64_t packed = (uint64_t(state.activeMods) << 48) | packKeys6(state.activeKeys);
-            __atomic_store_n(&gKbdActivePacked, packed, __ATOMIC_RELEASE);
-        }
-    };
-    auto releaseConsumer = [&]() {
-        uint8_t report[3];
-        tb710fu_vk::consumerReport(0, report);
-        retryConsumer = !virtualSubmit(report, sizeof report);
+        delivery.publish(virtualSubmit);
+        __atomic_store_n(&gKbdActivePacked, delivery.accepted, __ATOMIC_RELEASE);
     };
     for (;;) {
         KbdInjectItem item = {};
@@ -2943,9 +2933,9 @@ void kbd_inject_thread_entry(void *, wait_result_t)
                 gPendingMode = 0;
                 break;
             }
-            if ((have = gKbdQueue.pop(item))) break;
+            if ((have = delivery.next(gKbdQueue, item))) break;
 
-            unsigned delay = retryKeys || retryConsumer ? 100u : 0u;
+            unsigned delay = delivery.blocked() ? 100u : 0u;
             if (state.hasActiveInput) {
                 const unsigned ms = tb710fu_vk::waitMs(now, state.lastStateMs + kKbdWatchdogTimeoutMs);
                 if (!delay || ms < delay) delay = ms;
@@ -2960,26 +2950,26 @@ void kbd_inject_thread_entry(void *, wait_result_t)
                 uint64_t deadline = 0;
                 clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
                 IOLockSleepDeadline(gKbdQueueLock, &gKbdQueue, deadline, THREAD_UNINT);
-                if ((retryKeys || retryConsumer) && !gKbdReset && !gStop) break;
+                if ((delivery.blocked()) && !gKbdReset && !gStop) break;
             }
         }
         IOLockUnlock(gKbdQueueLock);
         if (reset) {
             kbdWatchdogOnClear(state);
             if (gVirtualKeyboardReport) publishState();
-            if (retryConsumer) releaseConsumer();
+            if (delivery.releaseConsumer) delivery.clearConsumer(virtualSubmit);
             if (stopping) break;
             continue;
         }
-        if (retryConsumer) releaseConsumer();
-        if (retryKeys) publishState();
+        if (delivery.releaseConsumer) delivery.clearConsumer(virtualSubmit);
+        if (delivery.releaseKeys) publishState();
         if (mode) touch_notify_mode(mode, modeSeq);
         if (!have) continue;
         // Sleep can clear a queue after a pop. Check again just before
         // dispatch. Do not hold this lock across IOHID or a tap delay.
         const bool chord = item.type == tb710fu_vk::AccessibilityChord::event;
-        if (chord && (retryKeys || retryConsumer || state.hasActiveInput ||
-                      tb710fu_backlight_is_off())) continue;
+        if ((chord || item.type == KbdAction::Tap) && !delivery.mayTap()) continue;
+        if (chord && tb710fu_backlight_is_off()) continue;
         IOLockLock(gKbdQueueLock);
         const bool parked = gKbdSleeping || gKbdReset || (chord && gKbdQueue.count) ||
                             __atomic_load_n(&gStop, __ATOMIC_ACQUIRE);
@@ -2991,6 +2981,9 @@ void kbd_inject_thread_entry(void *, wait_result_t)
             uint8_t down[9];
             tb710fu_vk::keyReport(item.mods, keys, down);
             if (virtualSubmit(down, sizeof down)) IOSleep(12);
+            // A tap can only start from idle, so sleep during the pulse
+            // can never restore a previous shortcut or a held screen key.
+            kbdWatchdogOnClear(state);
             publishState();
             IOSleep(10);
         } else if (item.type == KbdAction::ConsumerTap) {
@@ -2998,7 +2991,7 @@ void kbd_inject_thread_entry(void *, wait_result_t)
             uint8_t down[3];
             tb710fu_vk::consumerReport(item.usage, down);
             if (virtualSubmit(down, sizeof down)) IOSleep(12);
-            releaseConsumer();
+            delivery.clearConsumer(virtualSubmit);
         } else if (item.type == KbdAction::SetKeys) {
             const bool changed = item.mods != state.activeMods || memcmp(item.keys, state.activeKeys, 6u);
             kbdWatchdogOnKeyState(state, item.mods, item.keys, now_ns() / 1000000ull);

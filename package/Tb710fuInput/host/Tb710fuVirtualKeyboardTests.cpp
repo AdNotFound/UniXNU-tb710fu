@@ -53,8 +53,54 @@ static void accessibilityChord()
     for (unsigned i=1; i<9; ++i) assert(!report[i]);
 }
 
+static void rejectedReleases()
+{
+    using namespace tb710fu_vk;
+    using namespace opd2515_kbd;
+    Queue queue{};
+    Delivery delivery{};
+    Item next{};
+    uint8_t key[] = {4, 0, 0, 0, 0, 0};
+    unsigned calls = 0;
+    auto send = [&](const uint8_t *p, unsigned n) {
+        ++calls;
+        if (calls == 1) return n == 9 && p[0] == keyId && p[3] == 4;
+        // Only releases are allowed after a failed transition.
+        for (unsigned i = 1; i < n; ++i) assert(!p[i]);
+        return calls > 3;
+    };
+    kbdWatchdogOnKeyState(delivery.state, 2, key, 1);
+    delivery.publish(send);
+    assert(delivery.accepted && !delivery.mayTap());
+    kbdWatchdogOnClear(delivery.state);
+    assert(queue.push({Action::Tap, 0, 4, {}}));
+    for (unsigned i = 0; i < 2; ++i) {
+        delivery.publish(send);
+        assert(delivery.accepted && !delivery.next(queue, next));
+    }
+    delivery.publish(send);
+    assert(!delivery.accepted && delivery.mayTap() && delivery.next(queue, next));
+    assert(next.type == Action::Tap && next.usage == 4);
+    calls = 1;
+    assert(queue.push({Action::ConsumerTap, 0, 0x29d, {}}));
+    for (unsigned i = 0; i < 2; ++i) {
+        delivery.clearConsumer(send);
+        assert(!delivery.next(queue, next));
+    }
+    delivery.clearConsumer(send);
+    assert(delivery.next(queue, next) && next.usage == 0x29d);
+
+    // A rejected key-down followed by sleep cannot turn into a delayed press.
+    kbdWatchdogOnKeyState(delivery.state, 2, key, 2);
+    delivery.publish([](const uint8_t *, unsigned) { return false; });
+    assert(!delivery.state.hasActiveInput && delivery.blocked());
+    delivery.publish(send);
+    assert(!delivery.blocked() && !delivery.accepted);
+}
+
 int main()
 {
+    rejectedReleases();
     accessibilityChord();
     using namespace tb710fu_vk;
     using namespace opd2515_kbd;

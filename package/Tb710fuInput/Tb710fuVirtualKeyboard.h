@@ -65,6 +65,41 @@ inline void keyReport(uint8_t mods, const uint8_t *keys, uint8_t (&out)[9]) {
     for (unsigned i = 0; i < 6; ++i) out[3 + i] = keys ? keys[i] : 0u;
 }
 
+// One worker owns both virtual collections. A failed transition leaves
+// only a release to retry. Never resurrect an old press after sleep or
+// after a later key-up has been queued.
+struct Delivery {
+    opd2515_kbd::KbdWatchdogState state;
+    bool releaseKeys, releaseConsumer;
+    uint64_t accepted;
+
+    bool blocked() const { return releaseKeys || releaseConsumer; }
+    bool mayTap() const { return !blocked() && !state.hasActiveInput; }
+
+    template <class Send>
+    void publish(Send send) {
+        uint8_t report[9];
+        keyReport(state.activeMods, state.activeKeys, report);
+        releaseKeys = !send(report, sizeof report);
+        if (releaseKeys) {
+            opd2515_kbd::kbdWatchdogOnClear(state);
+        } else {
+            accepted = (uint64_t(state.activeMods) << 48) | opd2515_kbd::packKeys6(state.activeKeys);
+        }
+    }
+
+    template <class Send>
+    void clearConsumer(Send send) {
+        uint8_t report[3];
+        consumerReport(0, report);
+        releaseConsumer = !send(report, sizeof report);
+    }
+
+    bool next(Queue &queue, Item &item) const {
+        return !blocked() && queue.pop(item);
+    }
+};
+
 struct VolumeMapping {
     bool held, swap;
     uint8_t map(uint8_t sample, bool requested) {
