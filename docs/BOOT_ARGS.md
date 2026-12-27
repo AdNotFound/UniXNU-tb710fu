@@ -10,12 +10,21 @@ Use `python3 tools/tb710fu_bootargs.py --check` for the current board or add
 On the v15 development kernel, dropping the former selected mode 2 with a
 120000-tick threshold (5 ms). The corrected v15 boot read back both modes as 0.
 
-The board uses 1014 bytes. Adding ALS would require 1028 bytes. The loader
-omits the redundant `fb-gamma=2` only when needed for ALS, after checking the
-board settings. The generated `native_legacy_gamma_mode()` already defaults to
-2. The tablet read back all 1017 bytes and `DefaultColorSpaceIsSRGB=Yes`.
-Verify `kern.bootargs` and `kern.sched_preemption_disable_debug_mode` on each
-new image. Use `kern.tb710fu_als_status` to check the current sensor service.
+The current `board.toml` takes 962 bytes, or 976 with `tb710fu-als=1`.
+The two-volume-key Accessibility Shortcuts gesture defaults to enabled.
+To turn it off, add `tb710fu-accessibility-keys=0` (991 bytes in total, or
+1005 with ALS). Check the exact configuration before packaging:
+
+```sh
+python3 tools/tb710fu_bootargs.py --check --extra 'tb710fu-als=1 tb710fu-accessibility-keys=0'
+```
+
+All four variants keep `fb-gamma=2` and both timeout settings. The loader can
+omit the redundant gamma argument when an ALS configuration would otherwise
+reach the 1020-byte limit. The older 1017-byte ALS readback and
+`DefaultColorSpaceIsSRGB=Yes` belong to the earlier profile. Verify
+`kern.bootargs`, `kern.sched_preemption_disable_debug_mode` and
+`kern.tb710fu_als_status` on each new image.
 
 ## 1. Historical graphical desktop baseline (`pl93` / `pl94`, 5 GiB RAM)
 
