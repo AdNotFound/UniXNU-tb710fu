@@ -890,6 +890,22 @@ OSNumber *hid_new_location_id_number(const void *self);
 IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options);
 IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options);
 
+/* The desktop bridge filters its own typing endpoint by this product
+ * string before counting external keyboards. A Virtual transport alone
+ * only affects the separate lock-screen check. Keep our own VID/PID. */
+constexpr char kVirtualKeyboardProduct[] = "OPD2515 Virtual Keyboard";
+constexpr char kVirtualKeyboardTransport[] = "Virtual";
+
+OSString *virtual_keyboard_product(const void *)
+{
+    return OSString::withCString(kVirtualKeyboardProduct);
+}
+
+OSString *virtual_keyboard_transport(const void *)
+{
+    return OSString::withCString(kVirtualKeyboardTransport);
+}
+
 /* Defined further down with the rest of the family plumbing; the runtime
  * metaclass needs both before then. */
 const OSMetaClass *find_meta_class(const char *name);
@@ -945,6 +961,10 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
         install_hid_override(table, kHidSlotNewVersionNumber, (void *)&hid_new_version_number);
         install_hid_override(table, kHidSlotNewSerialNumberString, (void *)&hid_new_serial_number_string);
         install_hid_override(table, kHidSlotNewLocationIDNumber, (void *)&hid_new_location_id_number);
+    } else if (kind == kHidVirtualKeyboard) {
+        /* Publish the same identity to the IOHIDInterface nubs. */
+        install_hid_override(table, kHidSlotNewProductString, (void *)&virtual_keyboard_product);
+        install_hid_override(table, kHidSlotNewTransportString, (void *)&virtual_keyboard_transport);
     }
     if (kind == kHidAls || kind == kHidPogoTrackpad ||
         kind == kHidTrackpad || kind == kHidTouchCtrl) {
@@ -1531,7 +1551,7 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("ProductID", product_id, 32);
     device->setProperty("VersionNumber", 0x0100, 32);
     device->setProperty("Transport",
-                        kind == kHidVirtualKeyboard ? "Virtual" : kind == kHidKeys ? "SPMI"
+                        kind == kHidVirtualKeyboard ? kVirtualKeyboardTransport : kind == kHidKeys ? "SPMI"
                         : (kind == kHidAls || kind == kHidAccel) ? "ADSP" : "SPI");
     if (kind == kHidTouch || kind == kHidPen) {
         char uuid[37];
@@ -3716,10 +3736,10 @@ void touch_start(void)
     // worker must never acknowledge a keyboard update it cannot deliver.
     gKbdQueueLock = IOLockAlloc();
     if (gKbdQueueLock) {
-        gVirtualKeyboardDevice = create_hid_device("TB710FU On-Screen Keyboard", 1u, 6u, 0x17EFu, 8u,
+        gVirtualKeyboardDevice = create_hid_device(kVirtualKeyboardProduct, 1u, 6u, 0x17EFu, 8u,
                                                    gBuf->virtualKeyboardVtable, kHidVirtualKeyboard);
         if (gVirtualKeyboardDevice) {
-            if (start_hid_device(gVirtualKeyboardDevice, "TB710FU On-Screen Keyboard")) {
+            if (start_hid_device(gVirtualKeyboardDevice, kVirtualKeyboardProduct)) {
                 gVirtualKeyboardReport = IOBufferMemoryDescriptor::withCapacity(9u, kIODirectionNone);
             } else {
                 gVirtualKeyboardDevice->release();

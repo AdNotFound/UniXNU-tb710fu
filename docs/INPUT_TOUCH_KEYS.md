@@ -16,6 +16,13 @@ driver. A report ID selects a payload within a device.
 | Pogo trackpad | 10 | MTCompactV7 |
 | On-screen keyboard | 11 | Product `0x0008`, report 3 for six-key rollover and report 4 for consumer controls |
 
+The screen endpoint publishes `OPD2515 Virtual Keyboard` on the device and
+its HID interfaces. This is the product string the existing desktop bridge
+excludes before counting external keyboards. The separate lock-screen
+check also recognizes the `Virtual` transport. The keyboard retains its
+own `0x17ef:0x0008` identity. With the cover detached, check that the
+screen keyboard can still open automatically.
+
 The control interface still takes Feature report 7. The screen keyboard
 has its own report buffer and worker. A failed release is retried before
 another press. Held keys expire after three seconds and inactive direct
