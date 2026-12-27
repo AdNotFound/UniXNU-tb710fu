@@ -1927,6 +1927,11 @@ void service_pen_pairing()
     __atomic_store_n(&gPenCmdPending, 0u, __ATOMIC_RELEASE);
 }
 
+static uint16_t pen_report_word(const uint8_t *bytes)
+{
+    return uint16_t(unsigned(bytes[0]) | (unsigned(bytes[1]) << 8));
+}
+
 static int pen_write(void *, const uint8_t *report, int synthetic)
 {
     if (!gPenReport || !gPenVtableReady || !gPenDevice ||
@@ -1937,7 +1942,7 @@ static int pen_write(void *, const uint8_t *report, int synthetic)
         return false;
     }
     if (report[1] & 1u) {
-        const uint16_t pressure = report[6] | (uint16_t(report[7]) << 8);
+        const uint16_t pressure = pen_report_word(report + 6);
         if (pressure > gPenPeak) gPenPeak = pressure;
     } else if (gPenDelivery.last[1] & 1u) {
         __atomic_add_fetch(&gPenNativePeaks[tb710fu_nvt_pen_bin(gPenPeak)], 1u, __ATOMIC_RELAXED);
@@ -1984,8 +1989,8 @@ static void pen_leave()
     if (!gPenActive) return;
     gPenReleasePending = true;
     const auto &last = gPenDelivery.last;
-    const uint16_t x = last[2] | ((uint16_t)last[3] << 8);
-    const uint16_t y = last[4] | ((uint16_t)last[5] << 8);
+    const uint16_t x = pen_report_word(last + 2);
+    const uint16_t y = pen_report_word(last + 4);
     // Release either barrel switch even when there was only hover, then leave.
     if (last[1] & 7u) {
         if (!pen_submit(1, 0, 0, 0, x, y, 0, 0, 0, true)) return;

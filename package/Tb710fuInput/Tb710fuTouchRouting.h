@@ -205,7 +205,7 @@ struct Routing {
         // Separate its down from the previous incarnation's tip-up.
         frame.releaseFirst = delayed & held;
         uint32_t outside = 0;
-        for (unsigned i = 0; i < r.tpCount; ++i) outside |= bit(r.tpIds[i]);
+        for (unsigned i = 0; i < r.tpCount; ++i) outside |= bit(unsigned(r.tpIds[i]));
         if (engine.fourActive && (frame.releaseFirst ||
             ((outside & ~lastOutside) && (delayed || (lastOutside & ~outside)))))
             engine.fourTapInvalid = true;
@@ -250,7 +250,8 @@ struct Routing {
                 int32_t x, y, mx, my;
                 opd2515_touch::logicalBoundsForRotation(engine.cfg.displayRotation, mx, my);
                 opd2515_touch::physToLogicalPx(p.x, p.y, engine.cfg.displayRotation, x, y);
-                frame.cursor = {normalized(x, mx), normalized(y, my), p.id, false};
+                if (mx <= 0 || my <= 0) continue;
+                frame.cursor = {normalized(x, uint32_t(mx)), normalized(y, uint32_t(my)), p.id, false};
             }
         }
         return frame;
