@@ -34,6 +34,7 @@ struct Tb710fuBtVscShim {
         size_t total;
         bool patchCmdMask;
     } rxFramer;
+    bool droppingTail;
     bool cmdMaskPatched;
 
     static constexpr size_t kMaxLeConns = 8u;
@@ -129,6 +130,7 @@ struct Tb710fuBtVscShim {
         rxHead = 0;
         rxLen = 0;
         rxFramer = {};
+        droppingTail = false;
         clearLeConns();
         hasRandomAddress = false;
         leSanitizedCount = 0;
@@ -147,6 +149,24 @@ struct Tb710fuBtVscShim {
         peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
         peerAddrKind = 0;
         evCapLen = 0;
+    }
+
+    // Closing the TTY does not reset GENI. Preserve only the wire parser
+    // until the old packet ends, even across another immediate reopen.
+    void changeTtySession() {
+        const RxFramer inFlight = rxFramer;
+        reset();
+        if (inFlight.pos) {
+            rxFramer = inFlight;
+            droppingTail = true;
+        }
+    }
+
+    bool discardPreviousByte(uint8_t b) {
+        if (!droppingTail) return false;
+        (void)filterRxByte(rxFramer, b, false);
+        droppingTail = rxFramer.pos != 0;
+        return true;
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
@@ -741,6 +761,11 @@ struct Tb710fuBtVscShim {
             return 1;
         }
         return 0;
+    }
+
+    // GENI returns a byte count for a successful nonempty UART write.
+    static bool commandWritten(int result, size_t expected) {
+        return result > 0 && size_t(result) == expected;
     }
 
     void consumeForwarded() {
