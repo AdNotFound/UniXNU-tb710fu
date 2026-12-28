@@ -16,14 +16,13 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 defaults:
   run:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
-    timeout-minutes: 90
+    runs-on: macos-26-intel
+    timeout-minutes: 180
     steps:
       - name: Check out the private device project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -46,6 +45,26 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
         with:
           python-version: '3.13'
+      - name: Select Xcode on the Intel runner
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            XC=/Applications/Xcode_26.6.app
+          else
+            XC="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+          fi
+          if [ -z "$XC" ]; then
+            echo "No Xcode 26 installation found" >&2
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
       - name: Validate macOS profile and source locks
         run: python3 tools/ci_kernel.py configure
       - name: Exercise the actual CDC protocol, hardware predicates and DWC3 core
@@ -66,7 +85,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
+          key: brew-bottles-macos26-intel-llvm-lld-mtools-dtc-unifdef-v1
       - name: Install the official host tools
         run: |
           set -euo pipefail
