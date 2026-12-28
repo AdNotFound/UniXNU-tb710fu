@@ -21,6 +21,8 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
@@ -606,6 +608,31 @@ uint32_t gUbwcStaticCtrl = 0x40000000u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30)
 bool gUbwcInitialized;
 volatile uint64_t gUbwcStats[9]; /* 0:dpuq_hit 1:dpuq_miss 2:pair_ok 3:pair_fail 4:unpair 5:ubwc_flips 6:lin_flips 7:err_cnt 8:last_err */
 
+extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);
+extern "C" unsigned tb710fu_refresh_current_hz(void);
+extern "C" int tb710fu_adaptive_refresh_set(bool enabled);
+extern "C" bool tb710fu_adaptive_refresh_enabled(void);
+extern "C" void tb710fu_refresh_mode_selected(unsigned hz);
+
+int refreshHzSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(tb710fu_refresh_current_hz());
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 30 && val != 60 && val != 90 && val != 120 && val != 144) return EINVAL;
+    tb710fu_refresh_mode_selected(static_cast<unsigned>(val));
+    return tb710fu_panel_switch_hz(static_cast<unsigned>(val)) == 0 ? 0 : EIO;
+}
+
+int adaptiveRefreshSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = tb710fu_adaptive_refresh_enabled() ? 1 : 0;
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return tb710fu_adaptive_refresh_set(val != 0) == 0 ? 0 : EIO;
+}
+
 int ubwcModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
     int val = __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED);
@@ -637,6 +664,16 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_ctrl,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, ubwcCtrlSysctl, "IU",
     "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value");
+
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_refresh_hz,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, refreshHzSysctl, "I",
+    "NT36532 physical refresh rate (30/60/90/120/144 Hz)");
+
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_adaptive_refresh,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, adaptiveRefreshSysctl, "I",
+    "Adaptive refresh: peak on activity, 60 Hz static, 30 Hz idle (0=off, 1=on)");
 }  // namespace
 
 extern "C" void tb710fu_dpu_ubwc_init(void)
@@ -1904,9 +1941,9 @@ static unsigned measureScanoutHz()
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return 0;
     constexpr uint32_t kIntervals = 8;
-    constexpr unsigned kNominalRates[] = {60, 120, 144};
+    constexpr unsigned kNominalRates[] = {30, 60, 90, 120, 144};
     uint64_t timeout = 0;
-    nanoseconds_to_absolutetime(260000000ull, &timeout);
+    nanoseconds_to_absolutetime(520000000ull, &timeout);
     uint32_t previousFrame = scanoutWord(ctl, kIntfFrameCounter[0]);
     uint64_t previousTime = mach_absolute_time();
     const uint64_t start = previousTime;
@@ -1951,7 +1988,30 @@ static unsigned measureScanoutHz()
 
 static uint32_t gScanoutNominalHz;
 static bool gPanelBoot144Tried = false;
+static uint32_t gAdaptiveRefreshEnabled;
+static uint32_t gAdaptiveRefreshPeakHz = 120u;
+static uint32_t gAdaptiveRefreshThreadStarted;
+static uint64_t gAdaptiveLastActivityMach;
+static uint64_t gAdaptiveLastSwitchMach;
+static uint64_t gAdaptiveSwitches;
+static uint64_t gAdaptiveSwitchFailures;
+static uint32_t gAdaptiveDesiredHz;
+extern "C" uint64_t tb710fu_touch_last_mach(void);
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);
+
+static void adaptiveNoteActivity(uint64_t now)
+{
+    uint64_t old = __atomic_load_n(&gAdaptiveLastActivityMach, __ATOMIC_RELAXED);
+    while (now > old &&
+           !__atomic_compare_exchange_n(&gAdaptiveLastActivityMach, &old, now, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
+extern "C" void tb710fu_adaptive_refresh_activity(void)
+{
+    adaptiveNoteActivity(mach_absolute_time());
+}
 
 extern "C" unsigned native_legacy_scanout_hz(void)
 {
@@ -1962,18 +2022,22 @@ extern "C" unsigned native_legacy_scanout_hz(void)
             (PE_parse_boot_argn("tb710fu-144hz", &want144, sizeof(want144)) && want144 == 1u)
                 ? 144u : 120u;
         /* Boot at safe native 120 Hz (or 144 Hz if tb710fu-144hz=1). Runtime
-         * 120 <-> 144 Hz switches use SM8650 hardware DSI_DYN_REFRESH at VBLANK
-         * while keeping vtotal=2260 constant so NT36532 TDDI touch stays 100% stable. */
+         * switches keep the 120 Hz PLL: 144 Hz shrinks HFP, while 90/60/30 Hz
+         * stretch VFP exactly as the stock Android DFPS timing does. */
+        __atomic_store_n(&gAdaptiveRefreshPeakHz, bootTarget, __ATOMIC_RELAXED);
         if (bootTarget != 120u) {
             (void)tb710fu_panel_switch_hz(bootTarget);
             return __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
         }
     }
-    // A 60 Hz request uses 120 Hz physical scanout. Preserve the logical rate on queries.
     const unsigned logical = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
     if (logical) return logical;
     const unsigned hz = measureScanoutHz();
-    __atomic_store_n(&gScanoutNominalHz, (hz == 60 || hz == 120 || hz == 144) ? hz : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gScanoutNominalHz,
+                     (hz == 30 || hz == 60 || hz == 90 || hz == 120 || hz == 144) ? hz : 0u,
+                     __ATOMIC_RELAXED);
+    if (hz == 120 || hz == 144)
+        __atomic_store_n(&gAdaptiveRefreshPeakHz, hz, __ATOMIC_RELAXED);
     return hz;
 }
 
@@ -2045,9 +2109,10 @@ static unsigned dsiCmdBuffer(volatile uint8_t **outVa, uint32_t *outPa)
     return 1u;
 }
 
-static bool dsiSendRefreshBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
-                                volatile uint8_t *buf, uint32_t pa,
-                                uint8_t b2, uint8_t b3)
+static int dsiSendRefreshBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
+                               volatile uint8_t *buf, uint32_t pa,
+                               uint8_t b2, uint8_t b3,
+                               volatile uint32_t *ctl, uint32_t expectedFrame)
 {
     // NT36532 DT fps-to-*-command: four DCS long writes, LAST only on B3.
     // The DMA word count excludes alignment padding. Commit both links once.
@@ -2062,6 +2127,16 @@ static bool dsiSendRefreshBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1
     w[7] = 0xffff00b3u | (static_cast<uint32_t>(b3) << 8);
     __asm__ volatile("dsb sy" ::: "memory");
 
+    /* The host timing is staged to latch at the next VSYNC and this command is
+     * scheduled for line 1 of that same frame. If preparation crossed the frame
+     * boundary, triggering now would put the panel command one frame behind the
+     * host timing; refuse and let the caller roll back and retry. */
+    if (ctl) {
+        const uint32_t frame = scanoutWord(ctl, kIntfFrameCounter[0]);
+        const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
+        if (frame != expectedFrame || line >= 1700u) return -1;
+    }
+
     /* Linux 0713: commit DSI1 first, then trigger DSI0. */
     dsi1[0x0110u / 4u] = 3u;
     dsi0[0x0110u / 4u] = 3u;
@@ -2075,15 +2150,26 @@ static bool dsiSendRefreshBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
-    for (unsigned i = 0; i < 5000u; ++i) {
+    /* LP-mode command scheduled for the next frame: at 30 Hz that frame can be
+     * 33 ms away, plus the escape-mode transfer itself. Spin briefly, then
+     * sleep so an adaptive wake does not burn a core for a whole frame. */
+    for (unsigned i = 0; i < 200u; ++i) {
         if ((dsi0[0x0110u / 4u] & 1u) != 0u) {
             dsi0[0x0110u / 4u] = 3u;
             dsi1[0x0110u / 4u] = 3u;
-            return true;
+            return 1;
         }
         IODelay(10);
     }
-    return false;
+    for (unsigned i = 0; i < 88u; ++i) {
+        if ((dsi0[0x0110u / 4u] & 1u) != 0u) {
+            dsi0[0x0110u / 4u] = 3u;
+            dsi1[0x0110u / 4u] = 3u;
+            return 1;
+        }
+        IOSleep(1);
+    }
+    return 0;
 }
 
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
@@ -2096,7 +2182,8 @@ static uint64_t gPhysicalPeriod;
 // missed edge falls back to the independent eight-frame INTF measurement.
 static unsigned verifyPhysicalRate(unsigned target)
 {
-    for (unsigned i = 0; i < 22u; ++i) {
+    const unsigned waitMs = target ? (3000u / target + 12u) : 22u;
+    for (unsigned i = 0; i < waitMs; ++i) {
         const uint64_t period = __atomic_load_n(&gPhysicalPeriod, __ATOMIC_ACQUIRE);
         if (period) {
             uint64_t ns = 0;
@@ -2109,8 +2196,34 @@ static unsigned verifyPhysicalRate(unsigned target)
     return measureScanoutHz();
 }
 
+/* A DMA timeout only proves dsi0's completion bit was not observed; it does
+ * not by itself prove the panel received nothing. Snapshot both hosts before
+ * the caller restores the command-path registers so the next failure can
+ * distinguish a stalled schedule, a one-sided completion and a dead link. */
+static void dsiLogDmaTimeout(const char *tag, volatile uint32_t *dsi0, volatile uint32_t *dsi1,
+                             uint32_t pa, uint32_t origCtrl0, uint32_t origDma0,
+                             uint32_t origSched0, uint32_t origIntr0)
+{
+    printf("TB710FU GopDisplay: dsi_dma_timeout(%s) pa=%08x st=%08x/%08x int=%08x/%08x "
+           "vid=%08x/%08x tim=%08x/%08x dma=%08x/%08x sched=%08x/%08x "
+           "trig=%08x/%08x clk=%08x/%08x orig(ctrl=%08x dma=%08x sched=%08x int=%08x) "
+           "pll(dec=%02x lock=%02x)\n",
+           tag, pa,
+           dsi0[0x000cu / 4u], dsi1[0x000cu / 4u],
+           dsi0[0x0110u / 4u], dsi1[0x0110u / 4u],
+           dsi0[0x0010u / 4u], dsi1[0x0010u / 4u],
+           dsi0[0x002cu / 4u], dsi1[0x002cu / 4u],
+           dsi0[0x003cu / 4u], dsi1[0x003cu / 4u],
+           dsi0[0x0100u / 4u], dsi1[0x0100u / 4u],
+           dsi0[0x0084u / 4u], dsi1[0x0084u / 4u],
+           dsi0[0x011cu / 4u], dsi1[0x011cu / 4u],
+           origCtrl0, origDma0, origSched0, origIntr0,
+           dsi0[0x15e0u / 4u] & 0xffu, dsi0[0x16b0u / 4u] & 0xffu);
+}
+
 static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
-                                      unsigned targetHz, bool inBlank = false)
+                                      unsigned targetHz, volatile uint32_t *ctl,
+                                      uint32_t expectedFrame)
 {
     volatile uint8_t *buf = nullptr;
     uint32_t pa = 0;
@@ -2124,28 +2237,32 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     const uint32_t origIntr0 = dsi0[0x0110u / 4u], origIntr1 = dsi1[0x0110u / 4u];
     const uint32_t origClk0 = dsi0[0x011cu / 4u], origClk1 = dsi1[0x011cu / 4u];
 
-    const uint8_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;
-    const uint8_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;
+    /* Stock DT fps-to-*-command payloads: 30/60/120 share B2/B3, 90 and 144
+     * use the other TDDI grouping. All five command sets are dsi_lp_mode. */
+    const uint8_t b2 = (targetHz == 90u || targetHz == 144u) ? 0x80u : 0x91u;
+    const uint8_t b3 = (targetHz == 144u) ? 0x00u : ((targetHz == 90u) ? 0x80u : 0x40u);
 
     dsi0[0x011cu / 4u] = origClk0 | 0x23fu;
     dsi1[0x011cu / 4u] = origClk1 | 0x23fu;
     dsi0[0x0004u / 4u] = origCtrl0 | 7u;
     dsi1[0x0004u / 4u] = origCtrl1 | 7u;
-    dsi0[0x003cu / 4u] = 0x90000000u; /* BROADCAST_EN | EMBEDDED_MODE | HS */
-    dsi1[0x003cu / 4u] = 0x90000000u;
+    dsi0[0x003cu / 4u] = 0x94000000u; /* BROADCAST_EN | EMBEDDED_MODE | LPM */
+    dsi1[0x003cu / 4u] = 0x94000000u;
     // SM8650 dsi_ctrl_hw_22_schedule_dma_cmd: bit 28 enables line scheduling.
-    // DYN_REFRESH_DONE was observed near VSYNC (lines 2-14). In that
-    // case trigger directly instead of scheduling a line that already passed.
-    // Manual recovery keeps the original line-1 scheduler.
-    dsi1[0x100u / 4u] = inBlank ? 0u : ((sched1 & ~0xffffu) | 0x10000001u);
-    dsi0[0x100u / 4u] = inBlank ? 0u : ((sched0 & ~0xffffu) | 0x10000001u);
+    // Stock Android schedules the LP fps command for line 1, in VBP before the
+    // active scan of the frame whose VSYNC latches the new host timing.
+    dsi1[0x100u / 4u] = (sched1 & ~0xffffu) | 0x10000001u;
+    dsi0[0x100u / 4u] = (sched0 & ~0xffffu) | 0x10000001u;
     dsi0[0x0084u / 4u] = 4u;
     dsi1[0x0084u / 4u] = 4u;
     dsi0[0x0110u / 4u] = origIntr0 | 3u;
     dsi1[0x0110u / 4u] = origIntr1 | 3u;
     __asm__ volatile("dsb sy" ::: "memory");
 
-    const bool ok = dsiSendRefreshBatch(dsi0, dsi1, buf, pa, b2, b3);
+    const int batchRc = dsiSendRefreshBatch(dsi0, dsi1, buf, pa, b2, b3, ctl, expectedFrame);
+    if (batchRc == 0) {
+        dsiLogDmaTimeout("refresh", dsi0, dsi1, pa, origCtrl0, origDma0, sched0, origIntr0);
+    }
 
     dsi0[0x0110u / 4u] = (origIntr0 & ~3u) | 1u;
     dsi1[0x0110u / 4u] = (origIntr1 & ~3u) | 1u;
@@ -2160,7 +2277,8 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     dsi0[0x011cu / 4u] = origClk0;
     dsi1[0x011cu / 4u] = origClk1;
     __asm__ volatile("dsb sy" ::: "memory");
-    return ok ? 1u : 5u;
+    if (batchRc < 0) return 8u; /* missed the frame; caller retries */
+    return batchRc == 1 ? 1u : 5u;
 }
 
 /* Dual-DSI HS short write (DT=0x05, 0-param DCS, e.g. 0x28 Display Off / 0x29 Display On).
@@ -2223,6 +2341,9 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
         }
         IODelay(10);
     }
+    if (!ok) {
+        dsiLogDmaTimeout("short", dsi0, dsi1, pa, origCtrl0, origDma0, sched0, origIntr0);
+    }
 
     dsi0[0x0110u / 4u] = (origIntr0 & ~3u) | 1u;
     dsi1[0x0110u / 4u] = (origIntr1 & ~3u) | 1u;
@@ -2254,16 +2375,19 @@ extern "C" void tb710fu_gop_sleep_resume(void)
 {
     if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) == 0u) return;
     const unsigned rc = dsiSendShortDcsPair(0x29u);
+    adaptiveNoteActivity(mach_absolute_time());
     tb710fu_vblank_switch_quiet(false);
     printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
 }
 
-/* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
- * dsi_display_get_dfps_timing + dsi_bridge_pre_enable): keeps the 120 Hz PLL
- * (1.198 GHz) and vtotal=2260 (VFP=26) untouched for zero-flash switching and
- * 100% stable NT36532 TDDI touch, adjusting only per-link HFP (138 -> 40,
- * htotal 589 -> 491 => 143.95 Hz) via double-buffered DSI + DPU INTF flush. */
-static void dsiApplyHfpDfps(volatile uint32_t *dsi, volatile uint32_t *ctl,
+/* Lenovo TB710FU NT36532 DFPS, matching the stock Android panel description:
+ * dfps_immediate_porch_mode_vfp, supported list 120/144/90/60/30, base timing
+ * 1600x2000 per link at 120 Hz (HFP 138, VFP 26, VBP 232, clock 1.198 GHz).
+ * The PLL never moves. 144 Hz shrinks per-link HFP 138 -> 40 (htotal 589 ->
+ * 491, 143.95 Hz); 90/60/30 Hz stretch VFP to 779/2286/6806 (vtotal
+ * 3013/4520/9040). Host timing is double-buffered in both DSI hosts and the
+ * DPU interfaces and latches at VSYNC. */
+static void dsiApplyDfpsTiming(volatile uint32_t *dsi, volatile uint32_t *ctl,
                             uint32_t vtotal, uint32_t targetHtotal)
 {
     const uint32_t newTiming = ((vtotal - 1u) << 16) | (targetHtotal - 1u);
@@ -2313,7 +2437,8 @@ static void dsiApplyHfpDfps(volatile uint32_t *dsi, volatile uint32_t *ctl,
 
 static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
 {
-    if (targetHz != 60u && targetHz != 120u && targetHz != 144u) return -1;
+    if (targetHz != 30u && targetHz != 60u && targetHz != 90u &&
+        targetHz != 120u && targetHz != 144u) return -1;
     volatile uint32_t *dsi = dsiHostWindow();
     volatile uint32_t *ctl = scanoutCtl();
     if (!dsi || !ctl) return -2;
@@ -2325,48 +2450,121 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
         return -3;
     }
 
-    /* Hardware scanout stays at native 120 Hz PLL + vtotal=2260 (VFP=26).
-     * 144 Hz shrinks per-link HFP 138 -> 40 (htotal 589 -> 491, 143.95 Hz).
-     * 60 Hz runs on 120 Hz hardware scanout with 2x vsync pacing. */
-    const unsigned hwTargetHz = (targetHz == 144u) ? 144u : 120u;
-    const uint32_t targetHtotal = (hwTargetHz == 144u) ? 491u : 589u;
+    const uint32_t targetHtotal = (targetHz == 144u) ? 491u : 589u;
+    const uint32_t targetVtotal = (targetHz == 30u) ? 9040u :
+                                  ((targetHz == 60u) ? 4520u :
+                                   ((targetHz == 90u) ? 3013u : 2260u));
     const uint32_t curTiming = dsi[kDsiVideoTiming / 4u];
     const uint32_t curHtotal = (curTiming & 0xffffu) + 1u;
     const uint32_t curVtotal = ((curTiming >> 16) & 0xffffu) + 1u;
-
     const unsigned previous = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
-    const unsigned previousHw = previous == 60u ? 120u : previous;
-    if (allowFallback && previousHw == hwTargetHz && curHtotal == targetHtotal && curVtotal == 2260u) {
-        __atomic_store_n(&gScanoutNominalHz, targetHz, __ATOMIC_RELAXED);
-        printf("TB710FU GopDisplay: switch_hz mode=noop target=%u hw=%u htotal=%u vtotal=%u\n",
-               targetHz, hwTargetHz, curHtotal, curVtotal);
+    if (allowFallback && previous == targetHz &&
+        curHtotal == targetHtotal && curVtotal == targetVtotal) {
+        printf("TB710FU GopDisplay: switch_hz mode=noop target=%u htotal=%u vtotal=%u\n",
+               targetHz, curHtotal, curVtotal);
         return 0;
     }
 
     volatile uint8_t *prepared = nullptr;
     uint32_t preparedPa = 0;
-    if (allowFallback && dsiCmdBuffer(&prepared, &preparedPa) != 1u) return -7;
+    if (dsiCmdBuffer(&prepared, &preparedPa) != 1u) return -7;
     tb710fu_vblank_switch_quiet(true);
 
-    /* Same-frame atomic HFP-DFPS + NT36532 B2/B3 switch (zero-frame desync):
-     * 1) Wait for active video in Frame N, then stage double-buffered DSI + DPU
-     *    INTF HFP timing so the host latches the new htotal at Frame N+1 VSYNC.
-     * 2) Immediately (still in Frame N active video) schedule NT36532 B2/B3 DCS
-     *    in HS mode at Frame N+1 line 1 (VBP, before active scan) so both host
-     *    and panel TCON switch on Frame N+1 together without a 1-frame flash. */
-    auto waitActiveVideo = [ctl]() {
-        for (unsigned i = 0; i < 400u; ++i) {
-            const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
-            if (line >= 300u && line < 1600u) break;
+    /* Same-frame host + panel switch:
+     * 1) In early active video of frame N, stage the double-buffered DSI and
+     *    DPU INTF timing; it latches at frame N+1 VSYNC.
+     * 2) Still in frame N, schedule the stock LP-mode B2/B3 command for line 1
+     *    of frame N+1, so the panel TCON sees it in VBP before active scan.
+     * Starting late is how the two halves land a frame apart and flower, so a
+     * missed window aborts before any register write and retries next frame;
+     * a command that cannot be triggered in frame N rolls the staged timing
+     * back to the current totals and also retries. */
+    unsigned dcsRc = 8u;
+    uint32_t frameBeforeFlush = 0;
+    uint32_t startLine = 0;
+    uint32_t startRightLine = 0;
+    uint32_t lastFrameL = 0, lastFrameR = 0, lastLineL = 0, lastLineR = 0;
+    for (unsigned attempt = 0; attempt < 4u && dcsRc == 8u; ++attempt) {
+        bool inWindow = false;
+        for (unsigned i = 0; i < 2400u; ++i) {
+            const uint32_t frameL = scanoutWord(ctl, kIntfFrameCounter[0]);
+            const uint32_t lineL = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
+            const uint32_t frameR = scanoutWord(ctl, kIntfFrameCounter[1]);
+            const uint32_t lineR = scanoutWord(ctl, kIntfFrameCounter[1] + 4u) & 0xffffu;
+            const uint32_t lineDiff = lineL > lineR ? lineL - lineR : lineR - lineL;
+            lastFrameL = frameL; lastFrameR = frameR; lastLineL = lineL; lastLineR = lineR;
+            if (frameL == frameR && lineDiff <= 2u && lineL >= 300u && lineL < 900u) {
+                frameBeforeFlush = frameL;
+                startLine = lineL;
+                startRightLine = lineR;
+                inWindow = true;
+                break;
+            }
+            if (frameL == frameR && lineDiff <= 2u && (lineL < 300u || lineL >= 900u)) {
+                const uint32_t linesUntil = lineL < 300u ? 300u - lineL :
+                    (curVtotal > lineL ? curVtotal - lineL + 300u : 300u);
+                const uint32_t estUs = linesUntil * 3u;
+                if (estUs > 3000u) {
+                    const uint32_t sleepMs = (estUs - 2000u) / 1000u;
+                    IOSleep(sleepMs > 10u ? 10u : sleepMs);
+                    continue;
+                }
+            }
             IODelay(25);
         }
-    };
+        if (!inWindow) break;
+        dsiApplyDfpsTiming(dsi, ctl, targetVtotal, targetHtotal);
+        dcsRc = dsiSendRefreshDcsPair(dsi, dsi + (0x2000u / 4u), targetHz, ctl, frameBeforeFlush);
+        if (dcsRc == 8u) {
+            /* Nothing was triggered. Restore the staged totals before the next
+             * VSYNC can latch a host-only change. */
+            dsiApplyDfpsTiming(dsi, ctl, curVtotal, curHtotal);
+        }
+    }
+    if (dcsRc == 8u) {
+        dsi[0x01e8u / 4u] = 0u;
+        dsi[0x21e8u / 4u] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        tb710fu_vblank_switch_quiet(false);
+        printf("TB710FU GopDisplay: switch_hz aborted target=%u no same-frame window frame=%u/%u line=%u/%u\n",
+               targetHz, lastFrameL, lastFrameR, lastLineL, lastLineR);
+        return -8;
+    }
 
-    waitActiveVideo();
-    const uint32_t frameBeforeFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
-    dsiApplyHfpDfps(dsi, ctl, curVtotal, targetHtotal);
-    const unsigned dcsRc = dsiSendRefreshDcsPair(dsi, dsi + (0x2000u / 4u), hwTargetHz, false);
-    for (unsigned i = 0; i < 400u; ++i) {
+    if (dcsRc != 1u && (curHtotal != targetHtotal || curVtotal != targetVtotal)) {
+        /* The panel command did not complete, so the safest known state is
+         * the pre-switch host timing, not a blind jump to native 120 Hz.
+         * This also covers VFP-only changes (90/60/30 Hz), where htotal is
+         * unchanged. Roll back before clearing timing-DB mode or unquieting
+         * vblank, then verify the restored physical rate. */
+        const uint32_t revertFrame = scanoutWord(ctl, kIntfFrameCounter[0]);
+        dsiApplyDfpsTiming(dsi, ctl, curVtotal, curHtotal);
+        for (unsigned i = 0; i < 120u; ++i) {
+            if (scanoutWord(ctl, kIntfFrameCounter[0]) != revertFrame) break;
+            IOSleep(1);
+        }
+        dsi[0x01e8u / 4u] = 0u;
+        dsi[0x21e8u / 4u] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        tb710fu_vblank_switch_quiet(false);
+
+        const unsigned restoredHz =
+            (curHtotal == 491u && curVtotal == 2260u) ? 144u :
+            (curHtotal == 589u && curVtotal == 2260u) ? 120u :
+            (curHtotal == 589u && curVtotal == 3013u) ? 90u :
+            (curHtotal == 589u && curVtotal == 4520u) ? 60u :
+            (curHtotal == 589u && curVtotal == 9040u) ? 30u : 0u;
+        const unsigned measured = restoredHz ? verifyPhysicalRate(restoredHz)
+                                             : measureScanoutHz();
+        __atomic_store_n(&gScanoutNominalHz,
+                         (restoredHz && measured == restoredHz) ? restoredHz : 0u,
+                         __ATOMIC_RELAXED);
+        printf("TB710FU GopDisplay: switch_hz dcs failed rc=%u %u->%u, restored htotal=%u vtotal=%u measured=%u\n",
+               dcsRc, previous, targetHz, curHtotal, curVtotal, measured);
+        return (restoredHz && measured == restoredHz) ? -4 : -5;
+    }
+
+    for (unsigned i = 0; i < 800u; ++i) {
         if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) break;
         IODelay(50);
     }
@@ -2375,16 +2573,17 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
     __asm__ volatile("dsb sy" ::: "memory");
     tb710fu_vblank_switch_quiet(false);
 
-    const unsigned measured = verifyPhysicalRate(hwTargetHz);
-    printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u dcs=%u measured=%u\n",
-           allowFallback ? "hfp_dfps" : "hfp_fallback", targetHz, hwTargetHz,
-           curHtotal, targetHtotal, dcsRc, measured);
-    if (dcsRc == 1u && measured == hwTargetHz) {
+    const unsigned measured = verifyPhysicalRate(targetHz);
+    printf("TB710FU GopDisplay: switch_hz mode=%s %u->%u htotal=%u->%u vtotal=%u->%u line=%u/%u dcs=%u measured=%u\n",
+           allowFallback ? "dfps" : "dfps_fallback", previous, targetHz,
+           curHtotal, targetHtotal, curVtotal, targetVtotal, startLine, startRightLine, dcsRc, measured);
+    if (dcsRc == 1u && measured == targetHz) {
         __atomic_store_n(&gScanoutNominalHz, targetHz, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAdaptiveLastSwitchMach, mach_absolute_time(), __ATOMIC_RELAXED);
         return 0;
     }
     __atomic_store_n(&gScanoutNominalHz, 0u, __ATOMIC_RELAXED);
-    if (allowFallback) {
+    if (allowFallback && targetHz != 120u) {
         printf("TB710FU GopDisplay: switch_hz failed, reverting to native 120 Hz\n");
         return tb710fu_panel_switch_hz_impl(120u, false) == 0 ? -4 : -5;
     }
@@ -2399,6 +2598,137 @@ extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
     const int rc = tb710fu_panel_switch_hz_impl(targetHz, true);
     __atomic_clear(&switching, __ATOMIC_RELEASE);
     return rc;
+}
+
+extern "C" unsigned tb710fu_refresh_current_hz(void)
+{
+    return __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+}
+
+extern "C" bool tb710fu_adaptive_refresh_enabled(void)
+{
+    return __atomic_load_n(&gAdaptiveRefreshEnabled, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" void tb710fu_refresh_mode_selected(unsigned hz)
+{
+    if (hz == 120u || hz == 144u) {
+        __atomic_store_n(&gAdaptiveRefreshPeakHz, hz, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAdaptiveDesiredHz, hz, __ATOMIC_RELAXED);
+        adaptiveNoteActivity(mach_absolute_time());
+    } else if (hz == 30u || hz == 60u || hz == 90u) {
+        /* An explicitly selected fixed rate wins over the adaptive policy. */
+        __atomic_store_n(&gAdaptiveRefreshEnabled, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAdaptiveDesiredHz, hz, __ATOMIC_RELAXED);
+    }
+}
+
+static uint64_t adaptiveAgeMs(uint64_t now, uint64_t then)
+{
+    if (!then || now <= then) return then ? 0ull : 999999999ull;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - then, &ns);
+    return ns / 1000000ull;
+}
+
+static uint64_t adaptiveLastActivityMach(void)
+{
+    const uint64_t transfer = __atomic_load_n(&gAdaptiveLastActivityMach, __ATOMIC_RELAXED);
+    const uint64_t touch = tb710fu_touch_last_mach();
+    return touch > transfer ? touch : transfer;
+}
+
+static unsigned adaptivePeakHz(void)
+{
+    const unsigned peak = __atomic_load_n(&gAdaptiveRefreshPeakHz, __ATOMIC_RELAXED);
+    return (peak == 120u || peak == 144u) ? peak : 120u;
+}
+
+/* Android-style policy, deliberately slower than Qualcomm SDM idle switching:
+ * activity holds the selected peak, 700 ms without a transfer/touch drops to
+ * a true physical 60 Hz, and 2.5 s drops to a true physical 30 Hz. The next
+ * transfer or touch raises it again. Default off until the physical switch
+ * itself has been proven on hardware; enable with hw.tb710fu_adaptive_refresh. */
+static void adaptiveRefreshThread(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "tb710fu-adaptive-refresh");
+    uint64_t nextAttemptMach = 0;
+    for (;;) {
+        if (!tb710fu_adaptive_refresh_enabled() ||
+            __atomic_load_n(&gSleepPanelOff, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(200);
+            continue;
+        }
+        const uint64_t now = mach_absolute_time();
+        const uint64_t ageMs = adaptiveAgeMs(now, adaptiveLastActivityMach());
+        const unsigned peak = adaptivePeakHz();
+        const unsigned desired = ageMs < 700ull ? peak : (ageMs < 2500ull ? 60u : 30u);
+        __atomic_store_n(&gAdaptiveDesiredHz, desired, __ATOMIC_RELAXED);
+        const unsigned current = tb710fu_refresh_current_hz();
+        const unsigned effective = current ? desired : peak;
+        if (current != effective) {
+            const uint64_t lastSwitch =
+                __atomic_load_n(&gAdaptiveLastSwitchMach, __ATOMIC_RELAXED);
+            const uint64_t cooldownMs = effective > current ? 100ull : 500ull;
+            if (now < nextAttemptMach || adaptiveAgeMs(now, lastSwitch) < cooldownMs) {
+                IOSleep(20);
+                continue;
+            }
+            const int rc = tb710fu_panel_switch_hz(effective);
+            __atomic_store_n(&gAdaptiveLastSwitchMach, mach_absolute_time(), __ATOMIC_RELAXED);
+            if (rc == 0) {
+                __atomic_fetch_add(&gAdaptiveSwitches, 1ull, __ATOMIC_RELAXED);
+            } else {
+                __atomic_fetch_add(&gAdaptiveSwitchFailures, 1ull, __ATOMIC_RELAXED);
+                uint64_t backoff = 0;
+                nanoseconds_to_absolutetime(1000000000ull, &backoff);
+                nextAttemptMach = mach_absolute_time() + backoff;
+                printf("TB710FU GopDisplay: adaptive_refresh switch %u->%u failed rc=%d, backing off\n",
+                       current, effective, rc);
+            }
+        }
+        IOSleep(current && current < peak ? 20u : 50u);
+    }
+}
+
+extern "C" int tb710fu_adaptive_refresh_set(bool enabled)
+{
+    const unsigned peak = adaptivePeakHz();
+    const unsigned current = tb710fu_refresh_current_hz();
+    if (!enabled) {
+        const uint32_t was = __atomic_exchange_n(&gAdaptiveRefreshEnabled, 0u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gAdaptiveDesiredHz, peak, __ATOMIC_RELAXED);
+        printf("TB710FU GopDisplay: adaptive_refresh off current=%u peak=%u\n", current, peak);
+        if (was && current && current != peak) return tb710fu_panel_switch_hz(peak);
+        return 0;
+    }
+
+    if (current == 120u || current == 144u)
+        __atomic_store_n(&gAdaptiveRefreshPeakHz, current, __ATOMIC_RELAXED);
+    const unsigned effectivePeak = adaptivePeakHz();
+    adaptiveNoteActivity(mach_absolute_time());
+    __atomic_store_n(&gAdaptiveDesiredHz, effectivePeak, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAdaptiveRefreshEnabled, 1u, __ATOMIC_RELEASE);
+
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&gAdaptiveRefreshThreadStarted, &expected, 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        thread_t thread = THREAD_NULL;
+        if (kernel_thread_start(adaptiveRefreshThread, nullptr, &thread) != KERN_SUCCESS) {
+            __atomic_store_n(&gAdaptiveRefreshThreadStarted, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gAdaptiveRefreshEnabled, 0u, __ATOMIC_RELEASE);
+            printf("TB710FU GopDisplay: adaptive_refresh thread start failed\n");
+            return -1;
+        }
+        thread_deallocate(thread);
+    }
+    printf("TB710FU GopDisplay: adaptive_refresh on current=%u peak=%u static=60 idle=30\n",
+           current, effectivePeak);
+    if (current && current != effectivePeak) {
+        __atomic_store_n(&gAdaptiveLastSwitchMach, mach_absolute_time(), __ATOMIC_RELAXED);
+        return tb710fu_panel_switch_hz(effectivePeak);
+    }
+    return 0;
 }
 
 /* Hardware vblank.
@@ -2477,12 +2807,10 @@ void vblankIrq(void *)
     const uint64_t edge = mach_absolute_time();
     const uint64_t last = __atomic_exchange_n(&gPhysicalEdge, edge, __ATOMIC_RELAXED);
     if (last) __atomic_store_n(&gPhysicalPeriod, edge - last, __ATOMIC_RELEASE);
-    const uint32_t nomHz = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
-    if (nomHz != 60u || (count & 1u) == 0u) {
-        const uint64_t now = edge;
+    {
         const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
-        if (previous) gVblankInterval = now - previous;
-        __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
+        if (previous) gVblankInterval = edge - previous;
+        __atomic_store_n(&gVblankLast, edge, __ATOMIC_RELAXED);
     }
     regs[kVblankClear / 4u] = kVblankBit;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -2652,6 +2980,7 @@ extern "C" void native_legacy_transfer_observed(IOReturn status, const void *req
 {
     if (status == kIOReturnSuccess) {
         gTransfers = gTransfers + 1;
+        adaptiveNoteActivity(mach_absolute_time());
         if (!gTransferOkLogged) {
             gTransferOkLogged = true;
             printf("TB710FU GopDisplay: first transfer ok bytes=%llu request=%p transfers=%llu\n",
@@ -2891,6 +3220,13 @@ extern "C" void tb710fu_gop_display_report(void)
     /* What the panel and the controller actually latch, next to what the driver reported above. */
     native_legacy_report_vblank();
     native_legacy_report_panel_timing();
+    printf("TB710FU GopDisplay: adaptive_refresh enabled=%u current=%u peak=%u desired=%u "
+           "activity_age_ms=%llu switches=%llu failures=%llu\n",
+           tb710fu_adaptive_refresh_enabled() ? 1u : 0u, tb710fu_refresh_current_hz(),
+           adaptivePeakHz(), __atomic_load_n(&gAdaptiveDesiredHz, __ATOMIC_RELAXED),
+           (unsigned long long)adaptiveAgeMs(mach_absolute_time(), adaptiveLastActivityMach()),
+           (unsigned long long)__atomic_load_n(&gAdaptiveSwitches, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gAdaptiveSwitchFailures, __ATOMIC_RELAXED));
     printf("TB710FU GopDisplay: api_power off=%llu on=%llu skipped=%llu failed=%llu\n",
            (unsigned long long)__atomic_load_n(&gApiPowerOff, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&gApiPowerOn, __ATOMIC_RELAXED),
