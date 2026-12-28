@@ -21,7 +21,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     timeout-minutes: 180
     steps:
       - name: Check out the private device project
@@ -85,7 +85,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-bottles-macos26-intel-llvm-lld-mtools-dtc-unifdef-v1
+          key: brew-bottles-macos15-intel-llvm-lld-mtools-dtc-unifdef-v1
       - name: Install the official host tools
         run: |
           set -euo pipefail
