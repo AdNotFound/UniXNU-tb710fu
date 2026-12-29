@@ -1760,6 +1760,7 @@ int controlStart(void)
 // acknowledgement if another sleep starts before the worker sees the wake.
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
+static uint32_t gWifiWorkerRunning;
 
 // The parked worker has already stopped servicing the transport. Only a
 // change of PM generation can release it. Register first, then recheck to
@@ -1776,13 +1777,9 @@ static void wifiParkUntilResume(uint32_t request)
     }
 }
 
-IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
+static void wifiSetStandby(bool sleep)
 {
-    const bool sleep = message == kIOMessageSystemWillSleep;
-    if (!sleep && message != kIOMessageSystemWillPowerOn &&
-        message != kIOMessageSystemHasPoweredOn && message != kIOMessageSystemWillNotSleep)
-        return kIOReturnSuccess;
-
+    if (!__atomic_load_n(&gWifiWorkerRunning, __ATOMIC_ACQUIRE)) return;
     uint32_t previous = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
     while ((previous & 1u) != (uint32_t)sleep) {
         if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
@@ -1797,11 +1794,23 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
         for (unsigned waited = 0; waited < 2000u; waited += 10u) {
             if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
                 __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
-                return kIOReturnSuccess;
+                return;
             IOSleep(10);
         }
         printf("TB710FU Wifi: standby worker timeout\n");
     }
+}
+
+extern "C" void tb710fu_wifi_sleep_suspend(void) { wifiSetStandby(true); }
+extern "C" void tb710fu_wifi_sleep_resume(void) { wifiSetStandby(false); }
+
+IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
+{
+    const bool sleep = message == kIOMessageSystemWillSleep;
+    if (!sleep && message != kIOMessageSystemWillPowerOn &&
+        message != kIOMessageSystemHasPoweredOn && message != kIOMessageSystemWillNotSleep)
+        return kIOReturnSuccess;
+    wifiSetStandby(sleep);
     return kIOReturnSuccess;
 }
 
@@ -1880,6 +1889,7 @@ int stageAth12k(uint32_t mode)
     }
     gAth12kActive = true;
     native_tb710fu_wifi_stats[0] = 3;
+    __atomic_store_n(&gWifiWorkerRunning, 1u, __ATOMIC_RELEASE);
     if (!registerSleepWakeInterest(wifiSleepNotice, nullptr, nullptr))
         printf("TB710FU Wifi: sleep notification registration failed\n");
 

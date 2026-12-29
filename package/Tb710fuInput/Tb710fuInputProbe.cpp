@@ -69,6 +69,8 @@ extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
 extern "C" int tb710fu_lpm_pmic_should_wake(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_after_wake(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern "C" void tb710fu_wifi_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_wifi_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
@@ -4220,6 +4222,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         }
         if (tb710fu_a750_sleep_prepare) tb710fu_a750_sleep_prepare();
         if (tb710fu_audio_sleep_suspend) tb710fu_audio_sleep_suspend();
+        if (tb710fu_wifi_sleep_suspend) tb710fu_wifi_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
         if (tb710fu_lpm_before_sleep) tb710fu_lpm_before_sleep();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
@@ -4232,6 +4235,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_dock_suspend(0);
+        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        if (tb710fu_wifi_sleep_resume) tb710fu_wifi_sleep_resume();
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
@@ -4246,6 +4251,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         kbd_set_sleeping(false);
         torchResume();
         tb710fu_pen_dock_suspend(0);
+        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        if (tb710fu_wifi_sleep_resume) tb710fu_wifi_sleep_resume();
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
@@ -4374,6 +4381,28 @@ void keys_loop(void)
         }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
+            kbd_set_sleeping(false);
+            tb710fu_pen_dock_suspend(0);
+            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+            if (tb710fu_wifi_sleep_resume) tb710fu_wifi_sleep_resume();
+            if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+            if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            wakePromoteRetryNs = 0u;
+            wakePromoteReason = nullptr;
+            prevStable = 0;
+            coverRaw = -1;
+            coverCount = 0;
+            volume = {};
+            shortcut = {};
+            pwrSwallowed = false;
+            releasingWake = true;
+            tb710fu_key_filter_reset(&gKeyFilter);
+            keys_submit(0);
+            /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
+             * withholds kIOMessageSystemHasPoweredOn from registerSleepWakeInterest
+             * until FullWake. Promote DarkWake->FullWake and light the panel here
+             * immediately on a user wake (PON key or Hall cover) so one press wakes. */
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
             const auto &st = armcpu_sleep_stats;

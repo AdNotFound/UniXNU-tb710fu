@@ -69,6 +69,8 @@ struct Tb710fuBtVscShim {
     uint32_t vscCount;
     uint32_t vscUnique;
     uint16_t vscOpcodes[24];
+    uint32_t vscHits[24];
+    uint8_t vscLastSub[24];
     uint32_t stdErrors;
     uint32_t lastStdError;
     bool hasRandomAddress;
@@ -546,6 +548,14 @@ struct Tb710fuBtVscShim {
                "le_conn=%u ready=%u pb_fix=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, (unsigned)lastScanEnable,
                leAdvReports, classicConnects, connRequests, leConnects, leReadySynth, leAclPbFixed, vscCount,
                leSanitizedCount);
+        if (vscUnique > 0) {
+            printf("TB710FU BT: vsc_top");
+            for (uint32_t i = 0; i < vscUnique; ++i) {
+                if (vscHits[i] > 1)
+                    printf(" 0x%04x(sub=0x%02x)=%u", vscOpcodes[i], (unsigned)vscLastSub[i], vscHits[i]);
+            }
+            printf("\n");
+        }
     }
 
     uint8_t filterRxByte(RxFramer &f, uint8_t b, bool logPatch) {
@@ -720,23 +730,32 @@ struct Tb710fuBtVscShim {
         }
     }
 
-    void recordVsc(uint16_t opcode, uint8_t plen) {
+    void recordVsc(uint16_t opcode, const uint8_t *params, uint8_t plen) {
         ++vscCount;
+        const uint8_t sub = (params && plen > 0) ? params[0] : 0xffu;
         bool seen = false;
         for (uint32_t i = 0; i < vscUnique; ++i) {
-            if (vscOpcodes[i] == opcode) { seen = true; break; }
+            if (vscOpcodes[i] == opcode) {
+                ++vscHits[i];
+                vscLastSub[i] = sub;
+                seen = true;
+                break;
+            }
         }
         if (!seen) {
-            if (vscUnique < sizeof(vscOpcodes) / sizeof(vscOpcodes[0]))
-                vscOpcodes[vscUnique++] = opcode;
-            printf("TB710FU BT shim: intercepted VSC 0x%04x plen=%u (count=%u)\n",
-                   opcode, plen, vscCount);
+            if (vscUnique < sizeof(vscOpcodes) / sizeof(vscOpcodes[0])) {
+                vscOpcodes[vscUnique] = opcode;
+                vscHits[vscUnique] = 1u;
+                vscLastSub[vscUnique] = sub;
+                ++vscUnique;
+            }
+            printf("TB710FU BT shim: intercepted VSC 0x%04x plen=%u sub=0x%02x (count=%u)\n",
+                   opcode, plen, (unsigned)sub, vscCount);
         }
     }
 
     bool handleVsc(uint16_t opcode, const uint8_t *params, uint8_t plen) {
-        (void)params;
-        recordVsc(opcode, plen);
+        recordVsc(opcode, params, plen);
         uint8_t ev[32];
         size_t evLen = 0;
         ev[0] = 0x04;

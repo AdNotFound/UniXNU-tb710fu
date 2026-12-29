@@ -23,10 +23,12 @@ constexpr Key keys[] = {
     {code("#KEY"), code("ui32"), 4, 0x80},
     {code("B0AV"), code("ui16"), 2, 0x84},
     {code("CHCE"), code("flag"), 1, 0x80},
+    {code("zEPD"), code("ui8 "), 1, 0xD0},
 };
 constexpr unsigned keyCount = sizeof(keys) / sizeof(keys[0]);
 // Millivolts in low 16 bits, external charger present in bit 16, valid snapshot in bit 17.
 uint32_t gauge = 0;
+uint8_t silentRunning = 0;
 
 struct Message {
     uint32_t key;
@@ -61,7 +63,7 @@ class AppleSMCClient : public IOUserClient {
             else out->result = 0xb8;  // Key not found / end of enumeration.
             return kIOReturnSuccess;
         }
-        if (cmd != 5 && cmd != 9) return kIOReturnUnsupported;
+        if (cmd != 5 && cmd != 6 && cmd != 9) return kIOReturnUnsupported;
         for (const Key &key : keys) {
             if (key.name != name) continue;
             out->key = name;
@@ -70,8 +72,17 @@ class AppleSMCClient : public IOUserClient {
             out->attributes = key.attributes;
             if (cmd == 9) return kIOReturnSuccess;
             if (size != key.size) return kIOReturnBadArgument;
+            if (cmd == 6) {
+                if (name == code("zEPD")) {
+                    __atomic_store_n(&silentRunning, in->bytes[0], __ATOMIC_RELEASE);
+                    return kIOReturnSuccess;
+                }
+                out->result = 0x86;  // SmcNotWritable.
+                return kIOReturnSuccess;
+            }
             const uint32_t value = __atomic_load_n(&gauge, __ATOMIC_ACQUIRE);
             if (name == code("#KEY")) out->bytes[3] = uint8_t(keyCount);
+            else if (name == code("zEPD")) out->bytes[0] = __atomic_load_n(&silentRunning, __ATOMIC_ACQUIRE);
             else if (!(value & (1u << 17))) return kIOReturnNotReady;
             else if (name == code("CHCE")) out->bytes[0] = uint8_t((value >> 16) & 1u);
             else if (value & 0xffffu) {
