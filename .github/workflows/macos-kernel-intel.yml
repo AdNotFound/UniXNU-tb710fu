@@ -2,7 +2,7 @@ name: TB710FU Intel cross-build (XNU arm64e prelink)
 on:
   workflow_dispatch:
   push:
-    branches: ['exp/pth368-dev-intel']
+    branches: ['ci']
     paths: ['.github/workflows/macos-kernel-intel.yml']
 permissions:
   contents: read
