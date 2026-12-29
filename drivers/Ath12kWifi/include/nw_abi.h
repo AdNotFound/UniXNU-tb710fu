@@ -90,13 +90,22 @@ struct nw_wifi_events {
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
 #define NW_WIFI_SCAN_FREQUENCIES_MAX 64
+/* Apple80211 request 86 carries up to nine names and a wildcard. The
+ * control channel uses length-prefixed, zero-padded, binary SSIDs. */
+#define NW_WIFI_SCAN_NAMES_MAX 10
+struct nw_wifi_scan_names {
+  uint8_t count;
+  uint8_t records[NW_WIFI_SCAN_NAMES_MAX][33];
+};
 /* Count zero leaves channel selection to the supplicant. */
 int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
-enum { NW_MENU_CACHED = 1 }; /* Distinct from negative platform-specific errno values. */
+enum { NW_MENU_CACHED = 1, NW_MENU_BUSY }; /* Distinct from negative platform-specific errno values. */
 int nw_wifi_menu_scan(const uint8_t *ssid, size_t len);
 int nw_wifi_menu_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
+int nw_wifi_menu_scan_names(const struct nw_wifi_scan_names *names, const uint32_t *mhz, size_t count);
 int nw_wifi_scan_pending(void); /* Radio request or its queued acknowledgement, never a menu cache hit. */
 int nw_wifi_bss_count(void);
+int nw_wifi_bss_cache_fresh(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success */
 /* Apple80211's two independent walks over the same, age-compacted UI snapshot. */
 void nw_wifi_bss_clear(void);

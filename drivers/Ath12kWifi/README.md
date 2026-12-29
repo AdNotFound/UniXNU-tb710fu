@@ -26,12 +26,17 @@ for a network selection from wifid. Owner teardown releases its interface.
 
 The desktop station scans the 2.4 and 5 GHz channels that the current wiphy
 permits for 20 MHz operation. Directed scans of passive-only channels listen
-for beacons. Firmware frequency limits, per-channel flags and 11d remain
+for beacons. An all-passive request passes a null SSID list and a count of
+zero to rdev_scan. Mixed lists keep their SSIDs and individual channel flags.
+Firmware frequency limits, per-channel flags and 11d remain
 under ath12k control. The UI uses the worker's frequency snapshot and reports
 an unknown country when the wiphy has no applied two-letter country code.
 The first scan after opening the interface submits each radio's native channel
 list. A failed submission returns an error to the caller. The next scan retries
 the failed radio, and closing the interface clears all submission state.
+A saved peer can outlive the 30 s scan snapshot. Apple80211 reuses a cached
+list only while at least one result is still fresh. A cache miss follows
+normal scan admission, including the post-association and TX holdoffs.
 
 `userspace/driver_sheng.c` connects the original supplicant SME/WPA state
 machine to this endpoint. Settings supplies profiles through ADD/SET/
@@ -41,6 +46,13 @@ profiles offer open and OWE, passphrases allow PSK and SAE including FT,
 and raw PSKs omit SAE. The SME selects a suite from the AP advertisement.
 Host tests cover the profile and control mappings. Confirm negotiation and
 FT transitions on compatible APs with the matching daemon and kernel.
+
+After a radio transition, an idle station with a single enabled profile can
+resume even if DISCONNECT cleared its current selection. When no profile
+is loaded and the OS policy or keychain is unavailable, the daemon retries
+up to four times after 1, 2, 4 and 8 seconds. A completed scan can advance
+the next lookup. Explicit joins, disconnects and radio-off cancel pending
+lookups. These retries read local policy without requesting extra scans.
 
 Each accepted join has a 30-second deadline. Cancellation completes a
 pending request once; success follows port authorization. Association RSSI

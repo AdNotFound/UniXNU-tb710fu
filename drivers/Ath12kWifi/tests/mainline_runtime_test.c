@@ -57,6 +57,7 @@ static const struct lx_platform platform = { .boottime_ns = boot_ns, .now_ms = n
   .halt = halt, .log = log_line, .alloc = allocate, .free = release, .dma_alloc = dma_allocate,
   .dma_free = dma_release, .fw_get = firmware, .preempt_disable = disable_preemption, .preempt_enable = enable_preemption };
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) { assert(hw == expected_hw); ready_count++; }
+static unsigned named_scans;
 static int transport_send(void *context, uint64_t owner, const void *bytes, size_t length) {
   (void)context; (void)owner; struct nw_control_view view; assert(!nw_control_decode(bytes, length, &view));
   if (view.header.kind == NW_CONTROL_REPLY && view.header.operation == NW_CONTROL_INFO)
@@ -69,6 +70,22 @@ static int transport_send(void *context, uint64_t owner, const void *bytes, size
   }
   if (view.header.kind == NW_CONTROL_REPLY && view.header.operation == NW_CONTROL_INFO && block_info)
     return NW_CONTROL_SEND_AGAIN;
+  if (view.header.operation == NW_CONTROL_SCAN_REQUEST) {
+    size_t size;
+    const u8 *names = nw_control_get(&view, NW_CONTROL_ATTR_SCAN_SSIDS, &size);
+    if (names) {
+      assert(size == NW_WIFI_SCAN_NAMES_MAX * 33);
+      for (unsigned i = 0; i < NW_WIFI_SCAN_NAMES_MAX; ++i) {
+        assert(names[i * 33] == (i ? 1 : 0) && names[i * 33 + 1] == i);
+        for (unsigned k = 2; k < 33; ++k) assert(names[i * 33 + k] == 0);
+      }
+      const u8 *freqs = nw_control_get(&view, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &size);
+      assert(freqs && size == NW_WIFI_SCAN_FREQUENCIES_MAX * 4);
+      for (unsigned i = 0; i < NW_WIFI_SCAN_FREQUENCIES_MAX; ++i)
+        assert(get_unaligned_le32(freqs + i * 4) == 5180 + (i % 4) * 20);
+      ++named_scans;
+    }
+  }
   if (view.header.operation == NW_CONTROL_JOIN_REQUEST) {
     joins_sent++; join_session = owner; join_mhz = 0;
     nw_control_get_u32(&view, NW_CONTROL_ATTR_FREQUENCY, &join_mhz);
@@ -421,6 +438,7 @@ static void scan_reader_clear(void) {
   assert(nw_wifi_bss_next(1, &row) == 1);
   nw_wifi_bss_clear();
   assert(nw_wifi_bss_count() == 3 && nw_wifi_stats.bss_seen == 3 && status.scan_seq == seq);
+  assert(!nw_wifi_bss_cache_fresh()); /* Cleared rows are held for association only. */
   assert(!nw_wifi_bss_current(&row) && row.freq_mhz == 5180 && row.ssid[0] == 'A');
   assert(nw_wifi_bss_next(0, &row) == 2 && !row.ssid_len);
   assert(nw_wifi_bss_next(1, &row) == 1 && row.ssid[0] == 'A');
@@ -448,6 +466,7 @@ static void scan_cache_expiry(struct net_device *dev) {
   ticks += 30000; (void)lx_now_ms();
   scan_snapshot(dev);
   assert(nw_wifi_bss_count() == UI_BSS_MAX); /* Exactly 30 s is still valid. */
+  assert(nw_wifi_bss_cache_fresh());
   struct nw_bss_info result;
   assert(nw_wifi_bss_next(0, &result) == 1 && nw_wifi_bss_next(1, &result) == 1);
   ticks++; (void)lx_now_ms(); report_ap(500);
@@ -456,6 +475,7 @@ static void scan_cache_expiry(struct net_device *dev) {
   assert(nw_wifi_bss_count() == 2 && !nw_wifi_bss_get(0, &result));
   assert(ether_addr_equal(result.bssid, held->pub.bssid) && result.age_ms == 30001);
   assert(!nw_wifi_bss_get(1, &result) && get_unaligned_be16(result.bssid + 4) == 500 && !result.age_ms);
+  assert(nw_wifi_bss_cache_fresh()); /* The second row was just received. */
   cfg80211_unhold_bss(held);
 
   /* The daemon can request results before a new UI snapshot is taken. */
@@ -504,8 +524,28 @@ static void scan_cache_expiry(struct net_device *dev) {
   memcpy(status.bssid, result.bssid, ETH_ALEN); status.state = NW_STA_UP;
   ticks += 45000;
   assert(nw_wifi_bss_count() == 1 && !nw_wifi_bss_get(0, &result) && result.age_ms == 45000);
+  assert(!nw_wifi_bss_cache_fresh());
   clear_connection(NW_STA_IDLE);
   assert(!nw_wifi_bss_count());
+
+  /* Reproduce a wake with a retained peer and an expired scan list. */
+  (void)lx_now_ms(); /* Sync jiffies after the idle interval above. */
+  for (unsigned i = 0; i < 80; ++i) report_ap(i);
+  scan_snapshot(dev);
+  assert(nw_wifi_bss_cache_fresh() && nw_wifi_bss_count() == 80);
+  bss_held[0] = bss_held[1] = true;
+  ticks += 30001; (void)lx_now_ms();
+  assert(!nw_wifi_bss_cache_fresh() && nw_wifi_bss_count() == 2);
+  assert(!nw_wifi_bss_get(0, &result) && result.age_ms == 30001);
+  nw_wifi_power(0); nw_mainline_run();
+  slept_ms += 85000;
+  nw_wifi_power(1); nw_mainline_run();
+  /* The power transition has released both holds, even before a scan. */
+  assert(!nw_wifi_bss_cache_fresh() && !nw_wifi_bss_count());
+  ticks++; (void)lx_now_ms();
+  for (unsigned i = 0; i < 97; ++i) report_ap(i);
+  scan_snapshot(dev);
+  assert(nw_wifi_bss_cache_fresh() && nw_wifi_bss_count() == 97);
   puts("scan cache: UI/daemon limits, continuous age across sleep, held, joining and connected APs passed");
 }
 static void notification_boundary(struct net_device *dev) {
@@ -646,6 +686,27 @@ static void standby_scan_boundary(struct net_device *dev) {
   uint64_t session; assert(!nw_wifi_control_attach(&session)); send_initial_info(session);
   nw_wifi_disconnect(); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
   nw_wifi_set_events(&callbacks);
+  /* Exercise the largest event, including its zero-length wildcard and
+   * unused caller padding. The event must own its bytes after admission. */
+  struct nw_wifi_scan_names names;
+  memset(&names, 0xa5, sizeof(names));
+  names.count = NW_WIFI_SCAN_NAMES_MAX;
+  for (unsigned i = 0; i < names.count; ++i) {
+    names.records[i][0] = i ? 1 : 0;
+    names.records[i][1] = i;
+  }
+  u32 freqs[NW_WIFI_SCAN_FREQUENCIES_MAX];
+  for (unsigned i = 0; i < ARRAY_SIZE(freqs); ++i) freqs[i] = 5180 + (i % 4) * 20;
+  const unsigned prior_count = scan_completions;
+  assert(!nw_wifi_menu_scan_names(&names, freqs, ARRAY_SIZE(freqs)));
+  memset(&names, 0, sizeof(names));
+  memset(freqs, 0, sizeof(freqs));
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(named_scans == 1 && nw_wifi_scan_pending());
+  nl80211_send_scan_start(rdev, dev->ieee80211_ptr);
+  struct sk_buff *result = nl80211_build_scan_msg(rdev, dev->ieee80211_ptr, false);
+  assert(result); nl80211_send_scan_msg(rdev, result);
+  assert(!nw_wifi_scan_pending() && scan_completions == prior_count + 1);
   for (unsigned mode = 0; mode < 6; ++mode) {
     const unsigned before = scan_completions;
     assert(!nw_wifi_menu_scan(NULL, 0) && nw_wifi_scan_pending());
@@ -804,6 +865,8 @@ static void connected_menu_scan(void) {
   transmit();
   ticks += MENU_TX_QUIET_MS - 1;
   assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_CACHED && !ui.operation);
+  const struct nw_wifi_scan_names mixed = { .count = 2, .records = {{1, 1}, {0}} };
+  assert(nw_wifi_menu_scan_names(&mixed, NULL, 0) == NW_MENU_CACHED && !ui.operation);
   assert(menu_hold_until == deadline && bss_snapshot_ms == stamp);
   ticks++;
   assert(!nw_wifi_menu_scan(NULL, 0) && scan_waiting && !menu_hold_until);

@@ -41,6 +41,7 @@ struct ui_request {
   char password[64];
   u8 password_length, enabled, scan_frequency_count;
   u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX];
+  struct nw_wifi_scan_names scan_names;
 };
 static struct ui_request ui;
 static struct { bool pending, enabled, transition, applied; unsigned revision; } radio;
@@ -98,6 +99,10 @@ static u32 bss_age_ms(const struct nw_bss_info *entry, u64 now) {
     return 0xffffffffu;
   return entry->age_ms + (u32)(now - bss_snapshot_ms);
 }
+static bool bss_cleared(const struct nw_bss_info *bss) {
+  return bss_clear_valid &&
+      (bss_snapshot_ms <= bss_clear_ms || bss->age_ms >= bss_snapshot_ms - bss_clear_ms);
+}
 /* The worker restores the radio before any new frames can arrive. Account
  * for the part of the elapsed time that jiffies (mach_absolute_time) missed.
  * Like UniXNU/Ath12kWifi, compare it with the sleep-inclusive clock. */
@@ -131,8 +136,7 @@ static bool keep_cached_bss(const struct nw_bss_info *bss, bool held, u64 now) {
   /* age_parked_bsses folds sleep into cfg80211 ages. Compare on the
    * sleep-inclusive timeline, even when a clear races resume or a reader
    * still holds the pre-sleep snapshot. Don't subtract an age from zero. */
-  const bool cleared = bss_clear_valid &&
-      (bss_snapshot_ms <= bss_clear_ms || bss->age_ms >= bss_snapshot_ms - bss_clear_ms);
+  const bool cleared = bss_cleared(bss);
   if (!cleared && bss_age_ms(bss, now) <= JOIN_HINT_MAX_AGE_MS) return true;
   if (!(status.state >= NW_STA_AUTH && ether_addr_equal(status.bssid, bss->bssid)) &&
       !(status.state == NW_STA_AUTH && ether_addr_equal(joining_bssid, bss->bssid))) return false;
@@ -523,21 +527,34 @@ int nw_mainline_init(void) {
   nw_cfg80211_observe(&callbacks);
   return 0;
 }
-static int request_scan(const u8 *ssid, size_t length, const u32 *mhz, size_t count, bool menu) {
+static int request_scan(const u8 *ssid, size_t length, const u32 *mhz, size_t count,
+                        bool menu, const struct nw_wifi_scan_names *names) {
   if (length > 32 || (length && !ssid) || count > NW_WIFI_SCAN_FREQUENCIES_MAX || (count && !mhz)) return -EINVAL;
+  bool wildcard = !length && !names;
+  if (names) {
+    if (length || !names->count || names->count > NW_WIFI_SCAN_NAMES_MAX) return -EINVAL;
+    for (unsigned i = 0; i < names->count; ++i) {
+      if (names->records[i][0] > 32) return -EINVAL;
+      if (!names->records[i][0]) wildcard = true;
+    }
+  }
+  const bool directed = length || names;
   lx_shared_spin_lock(&boundary_lock);
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
   /* A restricted scan can arrive while an unrestricted scan is still queued.
    * Narrow only an unsent wildcard, never a join or a scan already on air. */
-  if (scan_waiting && !(count && !scan_dispatching && ui.operation == NW_CONTROL_SCAN_REQUEST &&
-                        !ui.scan_frequency_count && !ui.ssid_length && status.state < NW_STA_AUTH)) {
-    lx_shared_spin_unlock(&boundary_lock); return 0;
+  if (scan_waiting && !((count || directed) && !scan_dispatching && ui.operation == NW_CONTROL_SCAN_REQUEST &&
+                        !ui.scan_frequency_count && !ui.ssid_length && !ui.scan_names.count &&
+                        status.state < NW_STA_AUTH)) {
+    lx_shared_spin_unlock(&boundary_lock);
+    return menu && directed ? NW_MENU_BUSY : 0;
   }
-  if (menu && (status.state >= NW_STA_AUTH || join_waiting || ui.operation || radio.transition)) {
+  if (menu && (status.state >= NW_STA_AUTH || join_waiting || radio.transition ||
+               (ui.operation && !scan_waiting))) {
     const u64 now = lx_boottime_ns() / 1000000ULL;
     if (status.state != NW_STA_UP || join_waiting || ui.operation || radio.transition ||
         now < menu_scan_after || now < scan_coverage.retry_after ||
-        (!length && bss_count && menu_scan_covered(mhz, count, now))) {
+        (!directed && bss_count && menu_scan_covered(mhz, count, now))) {
       lx_shared_spin_unlock(&boundary_lock);
       return NW_MENU_CACHED;
     }
@@ -545,7 +562,7 @@ static int request_scan(const u8 *ssid, size_t length, const u32 *mhz, size_t co
      * out after returning to the home channel. Prefer the last snapshot
      * during a burst. Never renew its timestamp or extend the hold on TX.
      * A quiet retry can scan immediately, even before the hard deadline. */
-    if (!length && bss_count && status.freq_mhz >= 5000 && status.freq_mhz < 5925 &&
+    if (wildcard && bss_count && status.freq_mhz >= 5000 && status.freq_mhz < 5925 &&
         (tx_count || now < menu_tx_until)) {
       if (!menu_hold_until) menu_hold_until = now + MENU_TX_MAX_HOLD_MS;
       if (now < menu_hold_until) {
@@ -561,6 +578,11 @@ static int request_scan(const u8 *ssid, size_t length, const u32 *mhz, size_t co
   if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {
     memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;
     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
+    if (names) {
+      ui.scan_names.count = names->count;
+      for (unsigned i = 0; i < names->count; ++i)
+        memcpy(ui.scan_names.records[i], names->records[i], 1u + names->records[i][0]);
+    }
     ui.scan_frequency_count = count;
     if (count) memcpy(ui.scan_frequencies, mhz, count * sizeof(*mhz));
     if (!scan_waiting) scan_deadline = lx_now_ms() + 12000;
@@ -568,13 +590,17 @@ static int request_scan(const u8 *ssid, size_t length, const u32 *mhz, size_t co
   } else if (!scan_ack_pending) scan_ack_pending = SCAN_ACK_DEFERRED;
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
-int nw_wifi_scan(const u8 *ssid, size_t length) { return request_scan(ssid, length, NULL, 0, false); }
-int nw_wifi_menu_scan(const u8 *ssid, size_t length) { return request_scan(ssid, length, NULL, 0, true); }
+int nw_wifi_scan(const u8 *ssid, size_t length) { return request_scan(ssid, length, NULL, 0, false, NULL); }
+int nw_wifi_menu_scan(const u8 *ssid, size_t length) { return request_scan(ssid, length, NULL, 0, true, NULL); }
 int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size_t count) {
-  return request_scan(ssid, length, mhz, count, false);
+  return request_scan(ssid, length, mhz, count, false, NULL);
 }
 int nw_wifi_menu_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size_t count) {
-  return request_scan(ssid, length, mhz, count, true);
+  return request_scan(ssid, length, mhz, count, true, NULL);
+}
+int nw_wifi_menu_scan_names(const struct nw_wifi_scan_names *names, const u32 *mhz, size_t count) {
+  if (!names) return -EINVAL;
+  return request_scan(NULL, 0, mhz, count, true, names);
 }
 int nw_wifi_scan_pending(void) {
   lx_shared_spin_lock(&boundary_lock);
@@ -675,6 +701,23 @@ int nw_wifi_bss_count(void) {
   unsigned count = bss_count;
   lx_shared_spin_unlock(&boundary_lock);
   return count;
+}
+/* A held association is useful to CURRENT_NETWORK even after a long sleep
+ * or an explicit cache clear. It cannot by itself satisfy a scan request.
+ * Do not rewind either reader or renew the age of any surviving entry. */
+int nw_wifi_bss_cache_fresh(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  const u64 now = lx_boottime_ns() / 1000000ULL;
+  expire_cached_bsses(now);
+  int fresh = 0;
+  for (unsigned i = 0; i < bss_count; ++i) {
+    if (!bss_cleared(&bsses[i]) && bss_age_ms(&bsses[i], now) <= JOIN_HINT_MAX_AGE_MS) {
+      fresh = 1;
+      break;
+    }
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  return fresh;
 }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
@@ -935,7 +978,8 @@ void nw_mainline_run(void) {
   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
   if (pending.operation) {
-    u8 bytes[256 + NW_WIFI_SCAN_FREQUENCIES_MAX * 4]; struct nw_control_builder b;
+    u8 bytes[256 + NW_WIFI_SCAN_FREQUENCIES_MAX * 4 + sizeof(pending.scan_names.records)];
+    struct nw_control_builder b;
     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
       result = nw_cfg80211_begin_attempt();
@@ -950,7 +994,11 @@ void nw_mainline_run(void) {
       result = nw_cfg80211_begin_attempt();
       if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST) {
-      if (pending.ssid_length) result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
+      if (pending.scan_names.count)
+        result = nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, pending.scan_names.records,
+                                pending.scan_names.count * sizeof(pending.scan_names.records[0]));
+      else if (pending.ssid_length)
+        result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
       if (!result && pending.scan_frequency_count) {
         u8 frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX * 4];
         for (unsigned i = 0; i < pending.scan_frequency_count; ++i)
