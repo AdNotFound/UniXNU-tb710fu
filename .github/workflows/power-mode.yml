@@ -2,6 +2,9 @@ name: tb710fu-power-mode
 
 on:
   workflow_dispatch:
+  push:
+    branches: [exp/power-mode-prebuilt]
+    paths: [.github/workflows/power-mode.yml, tools/tb710fu-controls/power-mode.c]
 
 permissions:
   contents: read
