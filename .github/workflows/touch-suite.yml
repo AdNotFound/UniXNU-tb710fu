@@ -1,0 +1,96 @@
+name: tb710fu-touch-suite
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Select Xcode and expose it as Xcode.app
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          if [ ! -d /Applications/Xcode.app ]; then
+            XC="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+            if [ -z "$XC" ]; then XC="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"; fi
+            echo "Linking /Applications/Xcode.app -> $XC"
+            sudo ln -s "$XC" /Applications/Xcode.app
+          fi
+          export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          swiftc --version
+
+      - name: Build OPDTouchControl (arm64)
+        run: |
+          set -euo pipefail
+          # The script hardcodes the author's Xcode 27 beta build for
+          # appintentsmetadataprocessor; stamp the runner's Xcode instead.
+          BUILD_VER="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+          echo "Xcode build version: $BUILD_VER"
+          sed -i '' "s/--xcode-version 27A200c/--xcode-version $BUILD_VER/" \
+            tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh \
+            "$GITHUB_WORKSPACE/out/OPDTouchControl"
+
+      - name: Build OPDUnlock (arm64, no deploy)
+        run: |
+          set -euo pipefail
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh \
+            "$GITHUB_WORKSPACE/out/OPDUnlock"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          DIST="$GITHUB_WORKSPACE/dist/tb710fu-touch-suite"
+          mkdir -p "$DIST"
+          cp -R out/OPDTouchControl/OPDTouchControl.app "$DIST/"
+          cp -R out/OPDUnlock/OPDUnlockPlugin.bundle "$DIST/"
+          cp out/OPDUnlock/opd-unlockd out/OPDUnlock/opd-unlock-ctl "$DIST/"
+          cp tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$DIST/install-touchcontrol.sh"
+          cp tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist "$DIST/"
+          cp tools/tb710fu-touch-suite/OPDUnlock/org.unixnu.opd-unlockd.plist "$DIST/"
+          cp tools/tb710fu-touch-suite/OPDUnlock/restore_authdb.sh "$DIST/" 2>/dev/null || true
+          file "$DIST/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" \
+               "$DIST/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin" \
+               "$DIST/opd-unlockd" "$DIST/opd-unlock-ctl"
+          codesign -dv "$DIST/OPDTouchControl.app" 2>&1 | head -5
+          cat > "$DIST/INSTALL.txt" <<'EOF'
+          TB710FU touch suite (OPDTouchControl + OPDUnlock), built from bf0838d.
+          Ad-hoc signed. Keep a physical keyboard attached until login is verified.
+
+          1) OPDTouchControl (desktop + LoginWindow virtual keyboard):
+             bash install-touchcontrol.sh ./OPDTouchControl.app
+             (run as the signed-in user, no sudo; it installs to /Applications
+              and registers the LaunchAgent itself)
+             Grant Accessibility / Input Monitoring if prompted.
+
+          2) OPDUnlock (PIN / pattern / QWERTY at login):
+             sudo mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock"
+             sudo cp opd-unlockd "/Library/Application Support/org.unixnu.OPDUnlock/"
+             sudo cp opd-unlock-ctl /usr/local/bin/
+             sudo cp -R OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
+             sudo cp org.unixnu.opd-unlockd.plist /Library/LaunchDaemons/
+             sudo launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
+             Then open OPDTouchControl -> 触控锁屏与冷启自动登录, set PIN, enable.
+             Rollback: sudo bash restore_authdb.sh
+          EOF
+          tar -czf "$GITHUB_WORKSPACE/dist/tb710fu-touch-suite.tar.gz" \
+            -C "$GITHUB_WORKSPACE/dist" tb710fu-touch-suite
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-touch-suite-${{ github.run_id }}
+          path: dist/tb710fu-touch-suite.tar.gz
+          if-no-files-found: error
