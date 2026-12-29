@@ -1,0 +1,35 @@
+name: tb710fu-power-mode
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Build tb710fu-power-mode (arm64)
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          clang --version
+          mkdir -p dist
+          clang -arch arm64 -Wall -Wextra -Werror -O2 -fblocks \
+              -framework IOKit -framework CoreFoundation \
+              tools/tb710fu-controls/power-mode.c -o dist/tb710fu-power-mode
+          codesign -s - -f dist/tb710fu-power-mode
+          file dist/tb710fu-power-mode
+          codesign -dv dist/tb710fu-power-mode 2>&1 | head -5
+          shasum -a 256 dist/tb710fu-power-mode
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-power-mode-${{ github.run_id }}
+          path: dist/tb710fu-power-mode
+          if-no-files-found: error
