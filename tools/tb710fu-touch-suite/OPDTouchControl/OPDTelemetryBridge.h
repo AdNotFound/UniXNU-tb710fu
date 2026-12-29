@@ -185,6 +185,8 @@ typedef void (^OPDTelemetryReportHandler)(NSString * _Nullable basePath, NSError
 - (BOOL)setHallEnable:(BOOL)enable;
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
+- (int32_t)readAdaptiveRefresh;       // -1 unavailable (kernel without pth368), 0=off, 1=on
+- (BOOL)setAdaptiveRefresh:(BOOL)enable; // direct sysctl write; may fail EPERM as non-root
 
 // Export a fresh sanitized desktop report (.json + .md).
 - (void)exportSanitizedReportWithCompletion:(OPDTelemetryReportHandler)completion

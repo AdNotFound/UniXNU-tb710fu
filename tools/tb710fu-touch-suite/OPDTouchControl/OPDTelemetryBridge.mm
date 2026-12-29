@@ -729,6 +729,8 @@ static void *displayServices() {
 }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
+- (int32_t)readAdaptiveRefresh { return readSysctlInt("hw.tb710fu_adaptive_refresh", -1); }
+- (BOOL)setAdaptiveRefresh:(BOOL)enable { return writeSysctlInt("hw.tb710fu_adaptive_refresh", enable ? 1 : 0); }
 
 - (NSString *)writeReportForSample:(OPDCoreTelemetrySample *)s
                         subsystems:(NSArray<OPDSubsysEntry *> *)entries error:(NSError **)error {

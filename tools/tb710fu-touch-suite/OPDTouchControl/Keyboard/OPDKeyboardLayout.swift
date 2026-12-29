@@ -694,8 +694,9 @@ enum OPDKeyboardLayoutBuilder {
             return [
                 OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.30),
                 OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.0, sfSymbol: "globe"),
+                OPDKeySpec(id: "dictation", role: .dictation, style: .function, weight: 0.95, sfSymbol: "mic.fill"),
                 OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.95, sfSymbol: "command"),
-                OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 4.50),
+                OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 3.60),
                 OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.20, sfSymbol: "keyboard.chevron.compact.down"),
             ]
         }
@@ -706,12 +707,13 @@ enum OPDKeyboardLayoutBuilder {
                 OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.28),
                 OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.00, sfSymbol: "globe"),
                 OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.96, sfSymbol: "face.smiling"),
+                OPDKeySpec(id: "dictation", role: .dictation, style: .function, weight: 0.96, sfSymbol: "mic.fill"),
             ]
             if contextKind == .url {
-                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.90))
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.00))
                 row.append(OPDKeySpec(id: "url_sl", role: .literalText("/"), style: .function, weight: 0.95))
             } else {
-                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 5.20))
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 4.30))
             }
             row += [
                 OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 1.00, sfSymbol: "command"),
@@ -725,6 +727,7 @@ enum OPDKeyboardLayoutBuilder {
             OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.18),
             OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.98, sfSymbol: "globe"),
             OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.92, sfSymbol: "face.smiling"),
+            OPDKeySpec(id: "dictation", role: .dictation, style: .function, weight: 0.92, sfSymbol: "mic.fill"),
         ]
         if showDesktopMods {
             row += [
@@ -733,7 +736,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDKeySpec(id: "cmd_l",  role: .modifier(bit: OPDHidMod.cmd,  symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.96, sfSymbol: "command"),
             ]
         }
-        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: showArrows ? 4.40 : 6.20))
+        row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: showArrows ? 3.60 : 5.40))
         if showArrows {
             row += [
                 OPDKeySpec(id: "arr_l", role: .arrow(usage: OPDHidKey.leftArrow,  symbol: "arrow.left"),  style: .function, weight: 0.82, sfSymbol: "arrow.left"),

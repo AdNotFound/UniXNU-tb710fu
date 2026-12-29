@@ -114,6 +114,7 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
     @Published var hallEnable: Bool = false
+    @Published var adaptiveRefresh: Bool = false
     // On-demand 120Hz frame pacing depth (false = mode 1 light, true = mode 2 full)
     @Published var fbPerfDeep: Bool = false
 
@@ -199,6 +200,10 @@ final class OPDTelemetryStore: ObservableObject {
         setHallEnable(!awake)
         for action in ["pen", "doubleTap"] {
             if let on = prefs.object(forKey: "TB." + action) as? Bool { setAccessory(action, on) }
+        }
+        if let on = prefs.object(forKey: "TB.adaptiveRefresh") as? Bool,
+           bridge.readAdaptiveRefresh() >= 0, bridge.readAdaptiveRefresh() != (on ? 1 : 0) {
+            setAdaptiveRefresh(on)
         }
         refreshSwitchesFromKernel()
         startPenMonitoring()
@@ -321,6 +326,8 @@ final class OPDTelemetryStore: ObservableObject {
             chargeLimitOn = false
         }
         hallEnable = bridge.readHallEnable()
+        let ar = bridge.readAdaptiveRefresh()
+        if ar >= 0 { adaptiveRefresh = ar != 0 }
     }
 
     func setAlsEnable(_ on: Bool) {
@@ -345,6 +352,32 @@ final class OPDTelemetryStore: ObservableObject {
             hallEnable = bridge.readHallEnable()
             UserDefaults.standard.set(!hallEnable, forKey: "TBKeepAwake")
             controlDidChange()
+        }
+    }
+
+    func setAdaptiveRefresh(_ on: Bool) {
+        // hw.* sysctls are CTLFLAG_RW without ANYBODY: as the signed-in
+        // user the direct write may fail EPERM, so fall back to the
+        // system administrator prompt (no password is stored).
+        if bridge.setAdaptiveRefresh(on) {
+            adaptiveRefresh = on
+            UserDefaults.standard.set(on, forKey: "TB.adaptiveRefresh")
+            controlDidChange()
+            return
+        }
+        let script = "do shell script \"/usr/sbin/sysctl -w hw.tb710fu_adaptive_refresh=\(on ? 1 : 0)\" with administrator privileges"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var err: NSDictionary?
+            NSAppleScript(source: script)?.executeAndReturnError(&err)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let cur = self.bridge.readAdaptiveRefresh()
+                if cur >= 0 { self.adaptiveRefresh = cur != 0 }
+                if self.adaptiveRefresh == on {
+                    UserDefaults.standard.set(on, forKey: "TB.adaptiveRefresh")
+                }
+                self.controlDidChange()
+            }
         }
     }
 
@@ -911,6 +944,7 @@ struct OPDPopoverView: View {
             tile("双击亮屏", "hand.tap", telemetry.doubleTap) { telemetry.setAccessory("doubleTap", $0) }
             tile("手写笔", "pencil.tip", telemetry.pen) { telemetry.setAccessory("pen", $0) }
             tile("熄屏联网", "wifi", !telemetry.hallEnable) { telemetry.setHallEnable(!$0) }
+            tile("自适应刷新", "waveform.path.ecg", telemetry.adaptiveRefresh, action: telemetry.setAdaptiveRefresh)
         }
     }
 
