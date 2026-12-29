@@ -94,7 +94,11 @@ enum Tests {
         precondition(refused.message.contains("不允许") && refused.applied == "00")
         precondition(Snapshot.parse("v2 12336 0 17230 3 0 27 0 0 0 17230 17230 17230 2 0 17230 7") == nil)
         precondition(Snapshot.parse("v2 12336 0 0 0 0 27 0 0 0 0 0 0 0 0 12336 0")?.supportsManual == false)
-        precondition(Snapshot.parse("v2 0 0 0 8 0 0 0 0 0 17230 0 0 2 0 0 0")?.supportsManual == true)
+        // Offline alone does not establish permission to save a manual hint.
+        precondition(Snapshot.parse("v2 0 0 0 8 0 0 0 0 0 17230 0 0 2 0 0 0")?.supportsManual == false)
+        precondition(Snapshot.parse("v2 0 0 0 8 0 0 0 0 0 0 0 0 0 0 0 0")?.supportsManual == false)
+        precondition(Snapshot.parse("v2 0 0 0 8 0 0 0 0 0 0 0 0 0 0 0 2")?.supportsManual == true)
+        precondition(Snapshot.parse("v2 0 0 0 8 0 0 0 0 0 17230 0 0 2 0 0 2")?.supportsManual == true)
         precondition(Snapshot.parse("v2 12336 0 0 0 0 27 0 0 0 12336 0 0 0 0 12336 7") == nil)
         precondition(Preference.recent(["CN","JP","BD","NZ","AU","US","CA","CN"], adding: "JP") == ["JP","CN","BD","NZ","AU"])
         precondition(Preference.recent(["CN","CN","00","XX","cn","US","JP"], adding: "00") == ["CN","US","JP"])

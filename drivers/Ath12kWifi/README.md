@@ -60,7 +60,9 @@ country suppresses this fallback. No beacon power data is imported.
 Enable manual hints only in a suitable, validated regulatory test profile
 with `TB710FU_WIFI_USER_COUNTRY=1` at build time. This opts in to Linux
 `CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS` and its prerequisites. By default
-manual hints are disabled. Only a single self-managed radio with current
+manual hints are disabled. An offline driver reports the build permission
+for queuing a preference. A disabled build ignores old manual startup
+settings and continues automatic discovery. Only a single self-managed radio with current
 country support is eligible. Requests use ath12k's notifier for user hints
 and its native firmware command for automatic observations. Firmware
 decides which rules to return. The driver never grants channels, clears

@@ -108,7 +108,7 @@ static int wifi_region_preference(struct sysctl_oid *oid, void *, int, struct sy
     const int err = sysctl_handle_int(oid, &code, 0, req);
     if (err || !req->newptr) return err;
     if (code < 0 || code > 0x1ffff) return EINVAL;
-    if ((code & 0xffff) && s.capabilities && !(s.capabilities & 2U)) return ENOTSUP;
+    if ((code & 0xffff) && !(s.capabilities & 2U)) return ENOTSUP;
     return nw_wifi_region_prefer(static_cast<unsigned>(code)) ? EBUSY : 0;
 }
 

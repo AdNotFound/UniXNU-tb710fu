@@ -63,7 +63,7 @@ struct Snapshot: Codable {
     var rejection = 0
     var table: String?
     var capabilities = 0
-    var supportsManual: Bool { persistent && (phase == .offline || (capabilities & 2) != 0) }
+    var supportsManual: Bool { persistent && (capabilities & 2) != 0 }
 
     static let upper = [149, 153, 157, 161, 165]
     var busy: Bool { phase == .queued || phase == .waiting }
@@ -77,7 +77,9 @@ struct Snapshot: Codable {
             if rejection == 1 || rejection == 2 { return "固件没有所选地区的规则，当前地区未变。" }
             if rejection == 6 { return "驱动未能发送地区请求。请稍后重试。" }
             if rejection != 0 { return "固件拒绝了本次请求（代码 \(rejection)），请核对实际生效地区。" }
-            if phase == .offline { return "Wi-Fi 已关闭，打开时会读取已保存的设置。" }
+            if phase == .offline {
+                return supportsManual ? "Wi-Fi 已关闭，打开时会读取已保存的设置。" : "无线尚未就绪，当前只能使用自动识别。"
+            }
             if phase == .automatic && source == 3 { return "已恢复自动。等待新的地区信息，当前信道规则暂时不变。" }
             if phase == .queued && source == 3 { return "已恢复自动。正在等待无线设备空闲，以便提交识别结果。" }
             if phase == .confirmed && source == 1 { return "驱动已根据附近的无线网络确认地区。" }

@@ -13,14 +13,22 @@ struct nw_region_hint {
   uint64_t not_before, deadline, seen, queued_until, retry_at;
 };
 
-static inline int nw_hint_set(struct nw_region_hint *h, unsigned code, int startup) {
+/* While offline there is no wiphy to inspect. Only an opted-in build
+ * may queue a preference. The radio must still pass its live checks. */
+static inline unsigned nw_hint_caps(unsigned live, int offline, int manual_build) {
+  if (offline) return manual_build ? NW_CAP_MANUAL : 0;
+  return manual_build ? live : (live & ~NW_CAP_MANUAL);
+}
+
+static inline int nw_hint_set(struct nw_region_hint *h, unsigned code, int startup,
+                              unsigned caps) {
   if (code && !nw_region_code(code)) return -EINVAL;
   /* An old daemon may be restarting after a user already changed the mode. */
   if (startup && h->bootstrapped) return 0;
   /* The first startup read can race an automatic request. It takes
    * precedence; the worker still waits for the outstanding radio reply. */
   if (h->phase == NW_REGION_WAITING && code && !startup) return -EBUSY;
-  if (code && h->capabilities && !(h->capabilities & NW_CAP_MANUAL)) return -EOPNOTSUPP;
+  if (code && !(caps & NW_CAP_MANUAL)) return -EOPNOTSUPP;
   h->bootstrapped = 1;
   if (h->preference && !code) h->release = 1;
   h->preference = code;

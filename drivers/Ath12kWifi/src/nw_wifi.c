@@ -89,10 +89,18 @@ bool nw_wifi_recent_11d(struct ath12k *ar) {
   return nw_region_recent(event, domain, region_time());
 }
 
+/* Caller holds region_lock. Use the same gate for status and writes,
+ * including startup replay before any radio capabilities are available. */
+static unsigned region_preference_caps(void) {
+  return nw_hint_caps(hint.capabilities, region.status.phase == NW_REGION_OFFLINE,
+                      IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS));
+}
+
 void nw_wifi_region_get(struct nw_region_status *out) {
   lx_shared_spin_lock(&region_lock);
   *out = region.status;
   nw_hint_snapshot(out, &hint);
+  out->capabilities = region_preference_caps();
   if (out->phase != NW_REGION_OFFLINE) {
     const u64 now = region_time();
     if (!hint.source)
@@ -104,7 +112,7 @@ void nw_wifi_region_get(struct nw_region_status *out) {
 int nw_wifi_region_prefer(unsigned code) {
   if (code > 0x1ffffu) return -EINVAL;
   lx_shared_spin_lock(&region_lock);
-  int err = nw_hint_set(&hint, code & 0xffffu, code >> 16);
+  int err = nw_hint_set(&hint, code & 0xffffu, code >> 16, region_preference_caps());
   if (!err) {
     nw_region_submit(&region, 0, 0);
     region.automatic_done = 0;
