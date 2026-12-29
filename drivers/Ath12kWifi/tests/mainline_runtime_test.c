@@ -622,7 +622,8 @@ static void association_record(struct net_device *dev, struct ieee80211_channel 
   struct cfg80211_registered_device *rdev = wiphy_to_rdev(dev->ieee80211_ptr->wiphy);
   struct cfg80211_bss ap = { .channel = channel, .beacon_interval = 100,
       .capability = 0x11, .bssid = {2,1,2,3,4,8}, .signal = -54 };
-  u8 raw[sizeof(struct cfg80211_bss_ies) + 3] __aligned(8) = {0};
+  const u8 country[] = {7, 6, 'C', 'N', ' ', 36, 4, 20};
+  u8 raw[sizeof(struct cfg80211_bss_ies) + 3 + sizeof(country)] __aligned(8) = {0};
   struct cfg80211_bss_ies *ies = (void *)raw;
   ies->len = 3; ies->data[1] = 1; ies->data[2] = 'A'; ap.ies = ies;
   u8 frame[30] = {0}; memcpy(frame + 16, ap.bssid, ETH_ALEN);
@@ -649,11 +650,22 @@ static void association_record(struct net_device *dev, struct ieee80211_channel 
   assert(status.state == NW_STA_IDLE && nw_wifi_bss_current(&row) == -ENOENT);
   /* A successful retry at the same address must replace the old IEs. */
   ies->data[2] = 'A';
+  ies->len = 3 + sizeof(country);
+  memcpy(ies->data + 3, country, sizeof(country));
   assert(!nw_wifi_connect((const u8 *)"A", 1, ap.bssid, NULL, 0));
   nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
-  frame[26] = 0; nl80211_send_rx_assoc(rdev, dev, &data); authorized_fixture();
+  frame[26] = 0; nl80211_send_rx_assoc(rdev, dev, &data);
+  assert(!nw_mainline_country_evidence());
+  authorized_fixture();
   assert(!nw_wifi_bss_current(&row) && row.bssid[5] == 8 && row.caps == 0x21);
+  assert(nw_mainline_country_evidence() == 0x434e);
+  ticks += 300000;
+  assert(nw_mainline_country_evidence() == 0x434e);
+  status.freq_mhz++;
+  assert(!nw_mainline_country_evidence());
+  status.freq_mhz--;
   nw_wifi_disconnect(); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(!nw_mainline_country_evidence());
   /* Same address, different probe name. Never reuse the previous IEs. */
   ies->data[2] = 'X';
   assert(!nw_wifi_connect((const u8 *)"A", 1, ap.bssid, NULL, 0));
@@ -924,6 +936,28 @@ int main(void) {
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
   struct net_device *dev = nw_cfg80211_primary(); assert(dev && ready_count == 1 && nw_wifi_stats.stage == 4);
   struct nw_wifi_status state; nw_wifi_status_get(&state); assert(state.channels == 2 && !memcmp(state.mac, address, 6));
+  /* Same frequencies, different detection permissions. Reusing an older
+   * passive sweep would hide a newly available directed probe. */
+  wiphy_lock(expected_hw->wiphy);
+  const u32 original_flags = channels[1].flags;
+  scan_coverage.completed[1] = scan_coverage.pending = 2;
+  update_channels(expected_hw->wiphy);
+  assert(scan_coverage.pending == 2 && scan_coverage.completed[1] == 2);
+  channels[1].flags ^= IEEE80211_CHAN_NO_IR;
+  update_channels(expected_hw->wiphy);
+  assert(!scan_coverage.pending && !scan_coverage.completed[1]);
+  scan_coverage.pending = 3;
+  channels[1].flags ^= IEEE80211_CHAN_RADAR;
+  update_channels(expected_hw->wiphy);
+  assert(!scan_coverage.pending);
+  channels[1].flags = original_flags;
+  update_channels(expected_hw->wiphy);
+  const unsigned original_domain = published_domain;
+  scan_coverage.pending = 1;
+  published_domain ^= 1;
+  assert(nw_mainline_refresh_channels(expected_hw->wiphy) == original_domain);
+  assert(!scan_coverage.pending);
+  wiphy_unlock(expected_hw->wiphy);
   rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
   assert(starts == 1 && interfaces == 1);
   assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);

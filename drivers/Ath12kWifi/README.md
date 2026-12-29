@@ -38,6 +38,39 @@ A saved peer can outlive the 30 s scan snapshot. Apple80211 reuses a cached
 list only while at least one result is still fresh. A cache miss follows
 normal scan admission, including the post-association and TX holdoffs.
 
+On TB710FU, a change in the applied country, radar mask or passive mask
+invalidates scan coverage, including an in-flight sweep. The wireless
+worker samples the applied wiphy rules after channel-table submissions.
+Temporary station interfaces skip duplicate 11d starts for up to 60 seconds
+only when a recent firmware detection matches the current applied country.
+Firmware notifications continue to run through the native handler.
+
+The optional WiFiRegion utility reads `kern.tb710fu_wifi_region_status`.
+The root-only `kern.tb710fu_wifi_region` control requests a bounded native
+11d recheck in the world domain. A nonzero value identifies the expected
+location for comparison only. Zero cancels that comparison.
+
+The independent, privileged v2 preference selects automatic discovery or
+an assigned ISO country. Automatic mode first uses 11d. While the applied
+domain stays at 00, the worker also considers a matching connected peer's
+Country IE or consistent observations from multiple BSSIDs on distinct
+frequencies. Unassociated evidence expires after 15 seconds. A conflicting
+country suppresses this fallback. No beacon power data is imported.
+
+Enable manual hints only in a suitable, validated regulatory test profile
+with `TB710FU_WIFI_USER_COUNTRY=1` at build time. This opts in to Linux
+`CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS` and its prerequisites. By default
+manual hints are disabled. Only a single self-managed radio with current
+country support is eligible. Requests use ath12k's notifier for user hints
+and its native firmware command for automatic observations. Firmware
+decides which rules to return. The driver never grants channels, clears
+DFS/NO_IR flags or invents transmit limits. Read the applied wiphy and
+actual channel flags to verify a change.
+
+The macOS supplicant reads one root-owned preference at startup. It does
+not launch the UI. See [WiFiRegion](../../tools/tb710fu-wifi-region/) for
+the file format and interface.
+
 `userspace/driver_sheng.c` connects the original supplicant SME/WPA state
 machine to this endpoint. Settings supplies profiles through ADD/SET/
 SELECT_NETWORK. The active profile lives in RAM; saved credentials come
@@ -126,6 +159,9 @@ and packages it. The consuming kernel build compiles the production manifest.
 | Original SME/WPA handshake and rekey | `python3 tools/test-supplicant.py` |
 | Native cfg80211 mapping, simulated 5785 MHz and full scans, retry and power cycles | `python3 tools/test-cfg80211-control.py` |
 | Host-only channel policy and multi-radio retries | `clang -std=c11 -Wall -Wextra -Werror tests/scan_policy_test.c -o out/scan-policy && out/scan-policy` |
+| 11d refresh and channel reporting | `clang -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc tests/region_test.c -o out/region && out/region` |
+| Country IEs, automatic and manual requests | `clang -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc tests/region_hint_test.c -o out/hint && out/hint` |
+| macOS startup preferences | `clang -std=c11 -Wall -Wextra -Werror -Iuserspace tests/region_pref_test.c -o out/pref && out/pref` |
 | Buffers, scheduling and locks | `python3 tools/test-buffers.py`, `python3 tools/test-runtime.py`, `python3 tools/test-locks.py` |
 | Crypto and notification encoding | `python3 tools/test-crypto.py --kernel`, `python3 tools/test-wireless-events.py` |
 | Exact production objects and XNU imports | `python3 tools/check-mainline-link.py --build-report FILE --kernel FILE` |

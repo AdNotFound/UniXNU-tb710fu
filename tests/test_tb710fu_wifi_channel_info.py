@@ -51,7 +51,7 @@ static nw_wifi_status status;
             part(driver, "static struct {\n  u64 pending, completed", "static u64 bss_clear_ms;").replace("u64 ", "uint64_t "),
             part((DRIVER / "src/nw_scan_policy.h").read_text(),
                  "static inline bool nw_scan_channel_usable", "/* WMI takes"),
-            part(driver, "static void update_channels(", "\n}").rstrip() + "\n}",
+            part(driver, "static unsigned published_domain;", "static void ready("),
             part(board, "struct apple80211req {", "// The scan request's type field"),
             part(board, "struct channel {", "struct scan_result {"),
             part(board, "void fill_channel(", "void fill_result("),
@@ -122,6 +122,16 @@ int main() {
     wiphy w{nullptr,{&band,nullptr}};
     update_channels(&w);
     assert(!boundary_lock && status.channels == 3);
+    assert(published_domain == 0 && !memcmp(status.alpha2, "XX", 2));
+    ieee80211_regdomain world{{'0','0'}}, local{{'C','N'}};
+    scan_coverage.completed[1] = 10;
+    w.regd = &world;
+    assert(nw_mainline_refresh_channels(&w) == 0x3030 && !memcmp(status.alpha2, "XX", 2));
+    assert(!scan_coverage.completed[1]);
+    scan_coverage.completed[1] = 20;
+    w.regd = &local;
+    assert(nw_mainline_refresh_channels(&w) == 0x434e && !memcmp(status.alpha2, "CN", 2));
+    assert(!scan_coverage.completed[1]);
     for (bool desc : {true,false}) {
         outer(desc,0x3c00,0x3c00,0x2720);
         outer(desc,0x2720,0,0x2720);

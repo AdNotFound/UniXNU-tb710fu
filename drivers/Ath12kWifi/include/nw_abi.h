@@ -124,6 +124,19 @@ int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 qu
  * A rejected queue leaves ownership with the caller. No payload copy here. */
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *));
 void nw_wifi_status_get(struct nw_wifi_status *st);
+/* Board-only snapshots. Never include a network identifier or return a live
+ * Linux object across this boundary. Alpha-2 is first byte << 8 | second. */
+enum nw_region_phase {
+  NW_REGION_AUTO, NW_REGION_QUEUED, NW_REGION_WAITING, NW_REGION_CONFIRMED, NW_REGION_TIMEOUT,
+  NW_REGION_CONFLICT, NW_REGION_UNSUPPORTED, NW_REGION_FAILED, NW_REGION_OFFLINE, NW_REGION_CHANGED
+};
+struct nw_region_status {
+  unsigned applied, learned, requested, phase, active5, passive5, upper_mask, cooldown, linked;
+  unsigned preference, observed, target, source, rejection, last_table, capabilities;
+};
+void nw_wifi_region_get(struct nw_region_status *out);
+int nw_wifi_region_request(unsigned code);
+int nw_wifi_region_prefer(unsigned code);
 void nw_wifi_tx_reasons(char *text, int size);                          /* the driver's transmit completion counts, as text */
 void nw_wifi_link_state(char *text, int size); /* worker only; reads cached peer rates, no firmware request */
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b);

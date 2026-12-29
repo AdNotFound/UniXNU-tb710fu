@@ -8,6 +8,7 @@
 #include "nw_cfg80211_control.h"
 #include "nw_scan_policy.h"
 #include "nw_bss_policy.h"
+#include "nw_country_ie.h"
 #include "nw_events.h"
 
 #define UI_BSS_MAX 128
@@ -276,16 +277,52 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
   kfree_skb(packet); return 0;
 }
 static void input_flush(struct net_device *dev) { (void)dev; if (nw_events.rx_flush) nw_events.rx_flush(); }
+/* Only the executor publishes or consumes the pending regulatory table.
+ * Defer a new request until cfg80211 has published the previous one. */
+int nw_mainline_country_pending(struct wiphy *wiphy) {
+  return READ_ONCE(wiphy_to_rdev(wiphy)->requested_regd) != NULL;
+}
+
+/* Worker only. The radio snapshot is stable between polls. Do not walk a
+ * live cfg80211 list, disclose a BSSID, or take an extra scan cursor. */
+static bool current_peer(const struct nw_bss_info *b) {
+  return status.state == NW_STA_UP && status.ssid_len && status.ssid_len <= sizeof(b->ssid) &&
+         status.freq_mhz == b->freq_mhz && ether_addr_equal(status.bssid, b->bssid) &&
+         status.ssid_len == b->ssid_len && !memcmp(status.ssid, b->ssid, status.ssid_len);
+}
+
+unsigned nw_mainline_country_evidence(void) {
+  struct nw_country_observation o = {0};
+  const u64 now = lx_boottime_ns() / 1000000ULL;
+  lx_shared_spin_lock(&boundary_lock);
+  if (bsses && radio.enabled && !radio.transition && !stopping) {
+    for (unsigned i = 0; i < bss_count; ++i) {
+      const struct nw_bss_info *b = &bsses[i];
+      if (bss_cleared(b) || bss_age_ms(b, now) > 15000u) continue;
+      nw_country_record(&o, b, current_peer(b));
+    }
+    /* This is the authenticated association's own IE, never a stale scan.
+     * clear_connection(), auth, power and rejoin invalidate it. */
+    if (associated_valid && !hidden_ambiguous && now >= associated_seen_ms &&
+        current_peer(&bsses[UI_BSS_MAX]))
+      nw_country_record(&o, &bsses[UI_BSS_MAX], 1);
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  return nw_country_consensus(&o);
+}
 /* Called from the worker under the wiphy lock. Publish only the bands this
  * station scans and the kernel's applied domain, never a nearby AP's hint. */
-static void update_channels(struct wiphy *wiphy) {
+static unsigned published_domain;
+unsigned nw_mainline_refresh_channels(struct wiphy *wiphy) {
   uint16_t mhz[NW_WIFI_MAX_CHANNELS];
   uint64_t radar = 0, passive = 0;
   _Static_assert(NW_WIFI_MAX_CHANNELS <= 64, "channel masks cover the complete frequency list");
   unsigned count = 0;
   char country[2] = {'X', 'X'};
+  unsigned domain = 0;
   rcu_read_lock();
   const struct ieee80211_regdomain *regd = rcu_dereference(wiphy->regd);
+  if (regd) domain = ((unsigned char)regd->alpha2[0] << 8) | (unsigned char)regd->alpha2[1];
   if (regd && regd->alpha2[0] >= 'A' && regd->alpha2[0] <= 'Z' &&
       regd->alpha2[1] >= 'A' && regd->alpha2[1] <= 'Z')
     memcpy(country, regd->alpha2, sizeof(country));
@@ -302,14 +339,22 @@ static void update_channels(struct wiphy *wiphy) {
     }
   }
   lx_shared_spin_lock(&boundary_lock);
-  if (status.channels != count || memcmp(status.channel_mhz, mhz, count * sizeof(mhz[0])))
+  /* A previous listen-only sweep does not cover a newly active channel.
+   * An in-flight scan must not republish the old coverage on completion. */
+  if (published_domain != domain || status.channel_passive != passive || status.channel_radar != radar ||
+      status.channels != count || memcmp(status.channel_mhz, mhz, count * sizeof(mhz[0])))
     memset(&scan_coverage, 0, sizeof(scan_coverage));
+  published_domain = domain;
   memcpy(status.alpha2, country, sizeof(country));
   memcpy(status.channel_mhz, mhz, count * sizeof(mhz[0]));
   status.channel_radar = radar;
   status.channel_passive = passive;
   status.channels = count;
   lx_shared_spin_unlock(&boundary_lock);
+  return domain;
+}
+static void update_channels(struct wiphy *wiphy) {
+  nw_mainline_refresh_channels(wiphy);
 }
 static void ready(struct net_device *dev) {
   dev->input = input; dev->input_flush = input_flush;
@@ -510,6 +555,7 @@ int nw_mainline_init(void) {
   bss_snapshot_ms = menu_scan_after = menu_tx_until = menu_hold_until = 0;
   hint_awaiting_auth = false; memset(&missed_hint, 0, sizeof(missed_hint));
   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
+  published_domain = 0;
   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = SCAN_ACK_NONE;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = scan_dispatching = false; scan_deadline = 0;
   /* The radio is powered as soon as the module starts, so the station is idle and

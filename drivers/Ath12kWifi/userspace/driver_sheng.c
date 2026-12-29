@@ -8,6 +8,9 @@
 #include "wpa_supplicant_i.h"
 #include "nw_control_client.h"
 #include "nw_supplicant_frontend.h"
+#ifdef NW_TB710FU_REGION_STORE
+#include "nw_supplicant_region.h"
+#endif
 
 struct sheng_survey {
   unsigned mhz;
@@ -706,6 +709,11 @@ static void *sheng_init(void *context, const char *ifname)
     wpa_printf(MSG_WARNING, "sheng-wifi: init operstate=%u initial_autoselect=%d",
                operstate, driver->initial_autoselect);
   }
+#ifdef NW_TB710FU_REGION_STORE
+  /* Driver keeps this across radio transitions. Restore before the first
+   * preferred-network scan, including when the interface is initially off. */
+  nw_region_restore();
+#endif
   if (driver->initial_autoselect) sheng_schedule(driver);
   return driver;
 fail:
