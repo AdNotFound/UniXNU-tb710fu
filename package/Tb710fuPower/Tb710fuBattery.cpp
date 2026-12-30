@@ -22,6 +22,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -67,7 +68,7 @@ struct PowerSample {
     Tb710fuBatterySnapshot readings;
     uint32_t valid;
     uint32_t cycle;
-    uint64_t time;
+    uint64_t continuous;
 };
 
 IOSimpleLock *gPowerSampleLock;
@@ -77,6 +78,28 @@ bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
     return (valid & fields) == fields;
 }
+
+// A GLINK cycle spans several GETs. Its last answer can arrive after wake
+// even if the capacity and charge counter were both read before sleep.
+struct PowerCycleClock {
+    uint64_t continuous = 0;
+    uint64_t awake = 0;
+
+    bool coherent(uint64_t wallEnd, uint64_t awakeEnd) const {
+        if (!continuous || wallEnd < continuous || awakeEnd < awake) return false;
+        const uint64_t elapsed = wallEnd - continuous, active = awakeEnd - awake;
+        uint64_t skewNs = 0;
+        absolutetime_to_nanoseconds(elapsed > active ? elapsed - active : active - elapsed, &skewNs);
+        return skewNs <= 2000000ull;
+    }
+
+    bool endpoint(uint64_t wallEnd, uint64_t awakeEnd, uint32_t valid) const {
+        // powerd may keep an earlier status or USB state after a timeout.
+        constexpr uint32_t needed = (1u << BmStatus) | (1u << BmPresent) |
+                                    (1u << BmCapacity) | (1u << BmUsbOnline);
+        return hasSampleFields(valid, needed) && coherent(wallEnd, awakeEnd);
+    }
+};
 
 // One line per boot describing what the ADT says about the path this driver needs. Read-only.
 void survey()
@@ -122,6 +145,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     bool wasUp = false, published = false;
     uint32_t refreshes = 0;
     uint64_t lastNotification = 0, lastPowerCycle = 0;
+    PowerCycleClock cycleClock{};
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
     QcomAltmode altmode = {};
@@ -267,6 +291,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     void resetBatteryLink() {
         withdrawBatteryData();
         tb710fu_battmgr_init(&bm);
+        cycleClock = {};
         bm.sdp_limit_ua = sdpLimit;
     }
     void reportSubscription() {
@@ -309,6 +334,8 @@ class Tb710fuBattery : public IOPMPowerSource {
         uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES];
         const uint32_t n = tb710fu_battmgr_next(&bm, out);
         if (!n) return;
+        if (bm.in_flight && bm.cursor == BmStatus)
+            cycleClock = {mach_continuous_time(), mach_absolute_time()};
         if (tb710fu_power_link_send(link, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
     }
@@ -545,6 +572,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         reportPd();
     }
     void invalidateInput() {
+        setProperty("Tb710fuPowerSampleContinuousMs", 0ull, 64);
         // The USB fields have just been discarded. Preserve the independent
         // battery readings in IORegistry until a complete new cycle arrives.
         Tb710fuBatterySnapshot empty = {};
@@ -560,6 +588,15 @@ class Tb710fuBattery : public IOPMPowerSource {
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        // In-progress snapshots cannot be used as standby endpoints. Keep
+        // the existing awake-time notification cadence and 60 s refresh.
+        setProperty("Tb710fuPowerSampleContinuousMs", 0ull, 64);
+        const uint64_t continuous = mach_continuous_time();
+        const uint64_t awake = mach_absolute_time();
+        const bool coherent = cycleClock.coherent(continuous, awake);
+        const bool usable = cycleClock.endpoint(continuous, awake, bm.valid) &&
+                            s.present && s.charge_known && s.external_known;
+        cycleClock = {};
         const uint32_t cdcPhase = tb710fu_cdc_poll_status();
         if (bm.valid & (1u << BmUsbOnline)) {
             if (!s.external) ucsi.source_pdo = 0;
@@ -579,7 +616,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         setProperty("Tb710fuCdcReadyNotices", cdcReadyNotices, 32);
         setProperty("Tb710fuCdcAckRestores", cdcAckRestores, 32);
         if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
-            const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
+            const PowerSample sample = {s, bm.valid, bm.cycles_done, coherent ? continuous : 0ull};
             IOSimpleLockLock(lock);
             gPowerSample = sample;
             IOSimpleLockUnlock(lock);
@@ -675,6 +712,13 @@ class Tb710fuBattery : public IOPMPowerSource {
                    s.percent, s.voltage_mv, s.current_ma, s.charging);
         }
         updateStatus();
+        uint64_t continuousNs = 0, awakeNs = 0;
+        absolutetime_to_nanoseconds(continuous, &continuousNs);
+        absolutetime_to_nanoseconds(awake, &awakeNs);
+        setProperty("Tb710fuPowerSampleAwakeMs", awakeNs / 1000000ull, 64);
+        // Only seal a single awake cycle with fresh source and gauge state.
+        // This diagnostic must not change powerd or trigger another refresh.
+        if (usable) setProperty("Tb710fuPowerSampleContinuousMs", continuousNs / 1000000ull, 64);
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;
@@ -885,13 +929,18 @@ extern "C" void tb710fu_battery_report(void)
     }
     const PowerSample sample = gPowerSample;
     IOSimpleLockUnlock(lock);
-    if (!sample.time) {
-        printf("TB710FU power: waiting for first PMIC GLINK refresh\n");
+    if (!sample.continuous) {
+        printf("TB710FU power: waiting for a coherent PMIC GLINK refresh\n");
         return;
     }
 
     uint64_t ageNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - sample.time, &ageNs);
+    const uint64_t now = mach_continuous_time();
+    if (now < sample.continuous) {
+        printf("TB710FU power: PMIC GLINK sample clock discontinuity\n");
+        return;
+    }
+    absolutetime_to_nanoseconds(now - sample.continuous, &ageNs);
     const Tb710fuBatterySnapshot &s = sample.readings;
     printf("TB710FU power: source=pmic-glink cycle=%u age_ms=%llu external=%d charging=%d\n",
            sample.cycle, (unsigned long long)(ageNs / 1000000),

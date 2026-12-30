@@ -203,6 +203,129 @@ int main() {
                             str(POWER.parent / "Tb710fuUsbCdc"), str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=10)
 
+    def test_power_cycle_clock(self):
+        """Replay the actual GET sequence, a sleep, queued refresh and stale USB fallback."""
+        source = (POWER / "Tb710fuBattery.cpp").read_text(encoding="utf-8")
+
+        def part(a, b):
+            start = source.index(a)
+            return source[start:source.index(b, start)]
+
+        code = r"""
+#include "Tb710fuBattmgr.h"
+#include "QcomUcsi.h"
+#include <cassert>
+#include <cstring>
+uint64_t wall = 10000000000ull, up = 9000000000ull;
+uint64_t mach_continuous_time() { return wall; }
+uint64_t mach_absolute_time() { return up; }
+void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
+""" + part("bool hasSampleFields(", "// One line per boot") + r"""
+uint32_t tb710fu_cdc_usb_session() { return 0; }
+constexpr unsigned kRequestMs = 2000;
+uint32_t sent[6];
+int tb710fu_power_link_send(int, const uint8_t *data, uint32_t n) {
+    assert(n == sizeof(sent));
+    memcpy(sent, data, n);
+    return 0;
+}
+struct Mock {
+    bool wasUp = true, autoSdp = false;
+    QcomUcsi ucsi{};
+    bool ucsiEnabled = true, usbNotice = false, cdcStatusFresh = true, cdcInputOffline = true;
+    uint32_t ucsiPending = 0;
+    bool detached = false;
+    void tb710fu_cdc_detached_hint(int hint) { detached = hint != 0; }
+    int link = 1;
+    unsigned native_battery_stats[16]{};
+    Tb710fuBattmgr bm{};
+    PowerCycleClock cycleClock{};
+    Mock *request = this;
+    uint64_t seal = 0, pair = 0;
+    void setTimeoutMS(unsigned n) { assert(n == kRequestMs); }
+    void setProperty(const char *name, uint64_t value, unsigned width) {
+        assert(width == 64);
+        if (!strcmp(name, "Tb710fuPowerSampleContinuousMs")) seal = value;
+        else { assert(!strcmp(name, "Tb710fuPowerSampleAwakeMs")); pair = value; }
+    }
+""" + part("    void pump()", "    void reportUcsi()") + part(
+            "    void publish() {", "        const uint32_t cdcPhase =") + r"""
+        (void)coherent;
+""" + part("        uint64_t continuousNs = 0, awakeNs = 0;", "    void counters()") + r"""
+    bool cycle(uint64_t sleep, unsigned missed = BmFields) {
+        const auto count = bm.cycles_done;
+        const auto begin = wall;
+        while (bm.cycles_done == count) {
+            pump();
+            assert(bm.in_flight && cycleClock.continuous == begin);
+            const unsigned id = bm.cursor;
+            if (id == BmCharge) {
+                tb710fu_battmgr_refresh(&bm, 0);
+                wall += sleep;
+                pump(); // queued cycle must not replace the phase start
+                assert(cycleClock.continuous == begin);
+            }
+            if (id == missed) {
+                wall += 2000000000ull; up += 2000000000ull;
+                tb710fu_battmgr_timeout(&bm);
+                continue;
+            }
+            wall += 1000000; up += 1000000;
+            uint32_t value = id == BmStatus ? 2 : id == BmUsbOnline ? 0 :
+                             id == BmCapacity ? 4200 : id == BmCharge ? 3400000 : 1;
+            const uint32_t reply[] = {sent[0], sent[1], sent[2], sent[4], value, 0};
+            const int result = tb710fu_battmgr_receive(&bm, (const uint8_t *)reply, sizeof(reply));
+            assert(result == BmAnswer || result == BmCycleDone);
+        }
+        publish();
+        assert(!cycleClock.continuous && pair == up / 1000000);
+        return seal != 0;
+    }
+};
+int main() {
+    Mock m;
+    m.updateCdcHint();
+    assert(!m.detached);
+    m.ucsi.status_reads = 83; // pl560 UCSI ready, unplugged on battery
+    m.ucsi.status_valid = 1;
+    m.ucsi.state = kUcsiReady;
+    for (unsigned mask = 0; mask < 64; ++mask) {
+        m.wasUp = !(mask & 1);
+        m.ucsiEnabled = !(mask & 2);
+        m.ucsiPending = mask & 4;
+        m.usbNotice = mask & 8;
+        m.cdcStatusFresh = !(mask & 16);
+        m.cdcInputOffline = !(mask & 32);
+        m.updateCdcHint();
+        assert(m.detached == !mask);
+    }
+    m.wasUp = true;
+    tb710fu_battmgr_init(&m.bm);
+    tb710fu_battmgr_refresh(&m.bm, 1);
+    assert(m.cycle(0));
+    assert(!m.cycle(30000000000ull));
+    assert(m.cycle(0));
+    assert(m.cycle(2000000));
+    assert(!m.cycle(2000001));
+    assert(!m.cycle(0, BmUsbOnline));
+    assert(!m.cycle(0, BmStatus));
+    assert(!m.cycle(0, BmCapacity));
+    assert(!m.cycle(0, BmPresent));
+    assert(m.cycle(0));
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = Path(tmp) / "clock.cpp"
+            cpp.write_text(code, encoding="utf-8")
+            exe = cpp.with_suffix(".exe")
+            codec = cpp.with_suffix(".o")
+            cc = shlex.split(os.getenv("CC", "cc")) + shlex.split(os.getenv("CFLAGS", ""))
+            cxx = shlex.split(os.getenv("CXX", "c++")) + shlex.split(os.getenv("CXXFLAGS", ""))
+            subprocess.run([*cc, "-std=c11", "-c", str(POWER / "Tb710fuBattmgr.c"), "-o", str(codec)], check=True)
+            subprocess.run([*cxx, "-std=c++17", "-UNDEBUG", "-I", str(POWER), str(cpp), str(codec),
+                            "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_battery_data_snapshot(self):
         source = (POWER / "Tb710fuBattery.cpp").read_text(encoding="utf-8")
         codec = (POWER / "Tb710fuBattmgr.c").read_text(encoding="utf-8")
