@@ -2,6 +2,7 @@
 """Run the board's scheduler callback against a synthetic X4 EPSS table."""
 import os
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import tempfile
@@ -18,7 +19,24 @@ def harness():
         i = source.index(start)
         return source[i:source.index(end, i)]
 
-    return r"""
+    locked = "bool perfctlRaise(" in source
+    if locked:
+        # The serialized voter owns the lock, CPU state and simulated MMIO.
+        # Keep the same logical X4 mapping and vote assertions in both builds.
+        fixture = Path(__file__).with_name("test_tb710fu_cpufreq.py")
+        preamble = runpy.run_path(str(fixture))["PREAMBLE"] + r"""
+constexpr unsigned d = TbPower::sm8650DomainForMpidr(0x700);
+auto &slot = slots[d][0];
+"""
+        init = r"""
+    gPerfVoteLock[d] = &locks[d];
+    gPerfDomainReady[d] = 1;
+    gPerfCapLevel[d] = l.count - 1;
+    gQuietIdleAbs = 2000;
+""" + section("                __atomic_store_n(&gPerfWiLevel[d], (l.count", "                newlyReady |=")
+    else:
+        init = section("                __atomic_store_n(&gPerfCapLevel[d], l.count", "                newlyReady |=")
+        preamble = r"""
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
@@ -45,7 +63,8 @@ void wr32Relaxed(uintptr_t addr, unsigned reg, unsigned value) {
     ++writes;
     slot = value;
 }
-""" + section("void perfctlCsw(", "void registerPerfControl()") + r"""
+""" + section("void perfctlCsw(", "void registerPerfControl()")
+    return preamble + r"""
 int main() {
     // Deliberately avoid the fallback logical X4 ID. Use different indices
     // for the sorted table and the hardware slots.
@@ -60,8 +79,7 @@ int main() {
         l.index[i] = i + 3;
         l.khz[i] = 480000 + i * 100000;
     }
-""" + section("                __atomic_store_n(&gPerfCapLevel[d], l.count",
-              "                newlyReady |=") + r"""
+""" + init + r"""
     constexpr uint64_t now = 100000;
     auto dispatch = [&](int cls, unsigned expected, unsigned start = 0) {
         gCurLevelIdx[d] = start;
@@ -69,7 +87,9 @@ int main() {
         w.votedKHz = l.khz[start];
         writes = 0;
         const auto before = gPerfFastUps[d];
-        perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE}, next{cls};
+        perfcontrol_thread_data idle{}, next{};
+        idle.perfctl_class = PERFCONTROL_CLASS_IDLE;
+        next.perfctl_class = cls;
         perfctlCsw(IDLE, cpu, now - 20000, 0, &next, &idle, nullptr, nullptr);
         perfctlCsw(CONTEXT_SWITCH, cpu, now, 0, &idle, &next, nullptr, nullptr);
         assert(gCurLevelIdx[d] == expected && slot == l.index[expected]);
