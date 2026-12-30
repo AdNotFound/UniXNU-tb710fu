@@ -813,7 +813,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
                                  (NSWorkspace.didWakeNotification, false)] {
             powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                if !sleeping { OPDAudioIdleService.requestRelease() }
+                if sleeping {
+                    OPDUnlockDaemonClient.noteSystemWillSleep()
+                } else {
+                    OPDAudioIdleService.requestRelease()
+                    OPDUnlockDaemonClient.noteSystemDidWake()
+                }
                 MainActor.assumeIsolated {
                     self?.telemetry.penAssist.systemSleepChanged(sleeping)
                     self?.telemetry.audioOutput.polling.systemSleeping = sleeping
@@ -839,6 +844,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         sessionInactiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            OPDUnlockDaemonClient.noteSessionResigned()
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionResigned()
                 self?.transitionController?.dismiss()
@@ -1151,6 +1157,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 struct OPDTouchControlMain {
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--sleep-lock-status" {
+            let immediate = OPDNativeSleepPolicy.immediate().map { $0 ? "yes" : "no" } ?? "unknown"
+            print("immediate=\(immediate) owner=\(OPDNativeSleepPolicy.personalConsole())")
+            return
+        }
         if args.count == 2 && args[1] == "--audio-idle-status" {
             print(OPDAudioIdlePackage.diagnostic())
             return
