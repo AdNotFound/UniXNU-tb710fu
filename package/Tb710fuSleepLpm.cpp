@@ -57,12 +57,14 @@ constexpr uint32_t kPdcBank0   = 0x10u;
 constexpr uint32_t kPdcLevelHigh = 4u;
 constexpr uint32_t kPdcEnableInConfig = 0x30200u;
 
-// SM8650 live.dts cpu-idle-states:
+// SM8650 Gunyah inline PSCI CPU_SUSPEND states (bit 30 = 0 keeps vCPU context
+// across sleep while allowing Gunyah/TZ core & cluster collapse, matching
+// Opd2515Sleep.cpp and hardware-verified on TB710FU with err=0 rc=0):
 //   0 = WFI (baseline 5 Hz poll)
-//   1 = Core C4 rail-pc       (0x40000004)
-//   2 = Cluster-D4 L3-off     (0x41000044)
-//   3 = Cluster-E3 LLCC-off   (0x4100c344) + RPMh Sleep/Wake TCS
-constexpr uint32_t kSleepStates[4] = {0u, 0x40000004u, 0x41000044u, 0x4100c344u};
+//   1 = Core C4               (0x00000004)
+//   2 = Cluster-D4 L3-off     (0x01000044 + OSI)
+//   3 = Cluster-E3 LLCC-off   (0x0100c344 + OSI, default)
+constexpr uint32_t kSleepStates[4] = {0u, 0x00000004u, 0x01000044u, 0x0100c344u};
 constexpr uint32_t kWakeSpiPmic = 513u; // PDC pin 1 -> GIC SPI 481 -> INTID 513
 constexpr uint32_t kWakeSpiTlmm = 240u; // TLMM summary -> GIC SPI 208 -> INTID 240
 
@@ -122,9 +124,9 @@ uint32_t gCmdDbFoundRail = 0u;
 SleepVoteTable gBusTable = {};
 SleepVoteTable gFullTable = {};
 
-volatile int gSleepDepth = 0;       // 0..3
+volatile int gSleepDepth = 3;       // 0..3 (default 3 = Cluster-E3 0x0100c344)
 volatile int gSleepWakeIrq = 0;     // 0=off, 1=INTID 513 (PMIC0), 2=INTID 240 (TLMM)
-volatile int gSleepRpmhMode = 1;    // 0=off, 1=bus BCMs, 2=bus BCMs + xo/cx/mx/mxc rails
+volatile int gSleepRpmhMode = 0;    // 0=off (safe default), 1=DDR bus BCMs, 2=full bus+rails
 volatile int32_t gLastOsiRc = 0;
 volatile int32_t gLastVotesRc = 0;
 volatile uint32_t gVotesActive = 0u;
@@ -453,15 +455,15 @@ bool ensureRpmhInited() {
     }
     dbMap->release();
 
-    struct BusSpec { const char *name; uint32_t wake; };
+    struct BusSpec { const char *name; uint32_t wake; bool ddrOnly; };
     static constexpr BusSpec kBuses[] = {
-        {"MC0", 0x63fd4ff5u}, {"SH0", 0x63e80fa0u}, {"ACV", kVoteNone},
-        {"SN0", kVoteHigh},   {"SN1", kVoteLow},    {"SN2", kVoteHigh},
-        {"SN3", kVoteHigh},   {"SN4", kVoteLow},    {"CN0", kVoteLow},
-        {"CN1", kVoteLow},    {"MM0", kVoteHigh},   {"MM1", kVoteLow},
-        {"QUP0", kVoteLow},   {"QUP1", kVoteLow},   {"QUP2", kVoteLow},
-        {"QUP3", kVoteLow},   {"CE0", kVoteNone},   {"LP0", kVoteNone},
-        {"IP0", kVoteLow},    {"CO0", kVoteLow},    {"SH1", kVoteLow},
+        {"MC0", 0x63fd4ff5u, true},  {"SH0", 0x63e80fa0u, true},  {"ACV", kVoteNone, true},
+        {"SN0", kVoteHigh,   false}, {"SN1", kVoteLow,    false}, {"SN2", kVoteHigh, false},
+        {"SN3", kVoteHigh,   false}, {"SN4", kVoteLow,    false}, {"CN0", kVoteLow,  false},
+        {"CN1", kVoteLow,    false}, {"MM0", kVoteHigh,   false}, {"MM1", kVoteLow,  false},
+        {"QUP0", kVoteLow,   false}, {"QUP1", kVoteLow,   false}, {"QUP2", kVoteLow, false},
+        {"QUP3", kVoteLow,   false}, {"CE0", kVoteNone,   false}, {"LP0", kVoteNone, false},
+        {"IP0", kVoteLow,    false}, {"CO0", kVoteLow,    false}, {"SH1", kVoteLow,  false},
     };
     struct RailSpec { const char *name; uint32_t sleepVal; uint32_t wakeVal; };
     static constexpr RailSpec kRails[] = {
@@ -478,8 +480,8 @@ bool ensureRpmhInited() {
     for (const auto &b : kBuses) {
         const uint32_t addr = findCmdDbAddr(copy, kCmdDbSize, b.name);
         if (addr) {
-            if (gBusTable.add(addr, kVoteNone, b.wake) >= 0) ++gCmdDbFoundBus;
-            (void)gFullTable.add(addr, kVoteNone, b.wake);
+            if (b.ddrOnly) (void)gBusTable.add(addr, kVoteNone, b.wake);
+            if (gFullTable.add(addr, kVoteNone, b.wake) >= 0) ++gCmdDbFoundBus;
         }
     }
     for (const auto &r : kRails) {
@@ -745,6 +747,26 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
     nullptr, 0, ddrStatsSysctl, "A", "SM8650 live DDR frequency residency from rpmh-stats");
 
 } // namespace
+
+// Called once from registerStandby() after ArmCpu platform sleep is registered.
+// Arms PMIC0 SPI 513 and enables default Cluster-E3 (0x0100c344) deep sleep out of the box.
+extern "C" void tb710fu_lpm_init_boot(void) {
+    int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
+    (void)PE_parse_boot_argn("tb710fu-sleep-depth", &depth, sizeof(depth));
+    if (depth < 0) depth = 0;
+    if (depth > 3) depth = 3;
+    __atomic_store_n(&gSleepDepth, depth, __ATOMIC_RELEASE);
+    if (depth >= 1) {
+        if (ensurePmicIrqInited()) {
+            (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
+            __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
+            (void)armcpu_sleep_psci_control(1, kSleepStates[depth]);
+        } else {
+            __atomic_store_n(&gSleepDepth, 0, __ATOMIC_RELEASE);
+            (void)armcpu_sleep_psci_control(1, 0u);
+        }
+    }
+}
 
 // Blocking PM context (before secondary cores power off): map MMIO windows & cmd-db.
 extern "C" void tb710fu_lpm_before_sleep(void) {

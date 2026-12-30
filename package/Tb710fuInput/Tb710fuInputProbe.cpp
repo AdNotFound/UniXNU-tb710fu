@@ -59,6 +59,7 @@ extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_a750_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_a750_sleep_resume(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_init_boot(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_before_sleep(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_enter_masked(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
@@ -4248,6 +4249,7 @@ void registerStandby()
     }
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
+    if (tb710fu_lpm_init_boot) tb710fu_lpm_init_boot();
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
 }
 
@@ -4304,37 +4306,12 @@ void keys_loop(void)
         }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
-            kbd_set_sleeping(false);
-            tb710fu_pen_dock_suspend(0);
-            if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
-            if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-            if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
-            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
-            if (tb710fu_lpm_after_wake) tb710fu_lpm_after_wake();
-            sleepDrainEnd();
-            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
-            wakePromoteRetryNs = 0u;
-            wakePromoteReason = nullptr;
-            prevStable = 0;
-            coverRaw = -1;
-            coverCount = 0;
-            volume = {};
-            shortcut = {};
-            pwrSwallowed = false;
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
-            // Only wait for button release when woken by the power button itself;
-            // otherwise the user's next short press after a timer/cover wake gets swallowed!
-            releasingWake = power;
-            tb710fu_key_filter_reset(&gKeyFilter);
-            keys_submit(0);
-            /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
-             * withholds kIOMessageSystemHasPoweredOn from registerSleepWakeInterest
-             * until FullWake. Promote DarkWake->FullWake and light the panel here
-             * immediately on any wake (power, cover, timer, or deep powerdown). */
             const auto &st = armcpu_sleep_stats;
             const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                         ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+            if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
             if ((power || cover || st.last_reason == ArmcpuWakeSource ||
                  st.last_reason == ArmcpuWakeTimer || st.last_reason == ArmcpuWakePowerdown) &&
                 !coverClosedNow) {
@@ -4347,11 +4324,28 @@ void keys_loop(void)
                 (void)tb710fu_backlight_power(true);
                 if (cover) __atomic_add_fetch(&gCoverOpens, 1u, __ATOMIC_RELAXED);
                 else __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
-                /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
-                 * was still finishing SLEEP_STATE->ON_STATE (0->9) on the first call. */
                 wakePromoteReason = reason;
                 wakePromoteRetryNs = now + 200000000ull;
             }
+            kbd_set_sleeping(false);
+            tb710fu_pen_dock_suspend(0);
+            if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+            if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
+            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+            if (tb710fu_lpm_after_wake) tb710fu_lpm_after_wake();
+            sleepDrainEnd();
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            prevStable = 0;
+            coverRaw = -1;
+            coverCount = 0;
+            volume = {};
+            shortcut = {};
+            pwrSwallowed = false;
+            // Only wait for button release when woken by the power button itself;
+            // otherwise the user's next short press after a timer/cover wake gets swallowed!
+            releasingWake = power;
+            tb710fu_key_filter_reset(&gKeyFilter);
+            keys_submit(0);
         }
         if (wakePromoteRetryNs != 0u && now >= wakePromoteRetryNs) {
             wakePromoteRetryNs = 0u;

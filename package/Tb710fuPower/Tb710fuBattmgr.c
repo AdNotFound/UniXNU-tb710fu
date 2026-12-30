@@ -165,32 +165,25 @@ uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQ
     return TB710FU_BATTMGR_REQUEST_BYTES;
 }
 
-/* Automatic budgeting applies to PC USB ports (SDP=1, CDP=3, Type-C/FLOAT=5)
- * during an active USB session, bounded by the firmware's own USB_CURR_MAX.
- * Dedicated PD/PPS/DCP chargers stay under firmware control. */
+/* Automatic budgeting only lifts a starved USB 2.0 SDP (port=1, limit < 450 mA)
+ * during an active USB session. Type-C (port=5), CDP (port=3), and dedicated
+ * PD/PPS/DCP chargers stay completely under ADSP firmware control unless the
+ * user explicitly passes usb-sdp-ma. */
 static uint32_t wanted_limit(const Tb710fuBattmgr *b, int port)
 {
     if (b->sdp_limit_ua) {
         if (port == 1) return b->sdp_limit_ua;
         if (port == 3) return 1500000u;
-        if (port == 5) {
-            const uint32_t want = b->sdp_limit_ua > 1500000u ? b->sdp_limit_ua : 1500000u;
-            if ((b->valid & (1u << BmUsbMax)) && b->value[BmUsbMax] > 0 && b->value[BmUsbMax] != INT32_MAX) {
-                const uint32_t maximum = (uint32_t)b->value[BmUsbMax];
-                return maximum < want ? maximum : want;
-            }
-            return want;
-        }
         return 0u;
     }
     const uint32_t fields = (1u << BmUsbMax) | (1u << BmUsbLimit);
-    if ((port != 1 && port != 3 && port != 5) ||
+    if (port != 1 ||
         !b->usb_session || b->sample_session != b->usb_session ||
         b->refresh_wanted || (b->valid & fields) != fields ||
         b->value[BmUsbMax] <= 0 || b->value[BmUsbMax] == INT32_MAX ||
-        b->value[BmUsbLimit] <= 0) return 0;
+        b->value[BmUsbLimit] <= 0 || b->value[BmUsbLimit] >= 450000) return 0;
     const uint32_t maximum = (uint32_t)b->value[BmUsbMax];
-    const uint32_t budget = (port == 5) ? 2000000u : 1500000u;
+    const uint32_t budget = 1500000u;
     return maximum < budget ? maximum : budget;
 }
 
