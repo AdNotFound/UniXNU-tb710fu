@@ -62,6 +62,8 @@ extern "C" void tb710fu_a750_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_before_sleep(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_enter_masked(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
+extern "C" int tb710fu_lpm_pmic_should_wake(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_after_wake(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
@@ -4041,7 +4043,15 @@ void prepareStandby()
 
 int checkStandbyPower(uint32_t intid)
 {
-    if (intid == 513u) { // PMIC0 SPMI arbiter PDC wake SPI
+    if (intid == 513u) { // PMIC0 SPMI arbiter PDC wake SPI (PON power key + RTC alarm)
+        if (tb710fu_lpm_pmic_should_wake) {
+            const int why = tb710fu_lpm_pmic_should_wake();
+            if (why == 1) {
+                __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+                return 1;
+            }
+            if (why == 2) return 1; // RTC alarm
+        }
         uint8_t value = 0;
         const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
         if (rc == 0 && (value & TB710FU_PON_GEN3_KPDPWR) != 0u) {
@@ -4071,7 +4081,8 @@ int checkStandbyPower(uint32_t intid)
     }
     uint8_t value = 0;
     const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
-    if (!gWakeFilter.sample(rc == 0, (value & TB710FU_PON_GEN3_KPDPWR) != 0)) return 0;
+    // Wake on first valid hardware-debounced PON press (avoids missing short taps at 5 Hz).
+    if (rc != 0 || (value & TB710FU_PON_GEN3_KPDPWR) == 0u) return 0;
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
     return 1;
 }
@@ -4297,7 +4308,9 @@ void keys_loop(void)
             tb710fu_pen_dock_suspend(0);
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+            if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
             if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+            if (tb710fu_lpm_after_wake) tb710fu_lpm_after_wake();
             sleepDrainEnd();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             wakePromoteRetryNs = 0u;
@@ -4308,20 +4321,24 @@ void keys_loop(void)
             volume = {};
             shortcut = {};
             pwrSwallowed = false;
-            releasingWake = true;
+            const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
+            const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
+            // Only wait for button release when woken by the power button itself;
+            // otherwise the user's next short press after a timer/cover wake gets swallowed!
+            releasingWake = power;
             tb710fu_key_filter_reset(&gKeyFilter);
             keys_submit(0);
             /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
              * withholds kIOMessageSystemHasPoweredOn from registerSleepWakeInterest
              * until FullWake. Promote DarkWake->FullWake and light the panel here
-             * immediately on a user wake (PON key or Hall cover) so one press wakes. */
-            const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
-            const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
+             * immediately on any wake (power, cover, timer, or deep powerdown). */
             const auto &st = armcpu_sleep_stats;
             const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                         ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-            if ((power || cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow) {
-                const char *reason = cover ? "HallCover" : "PowerButton";
+            if ((power || cover || st.last_reason == ArmcpuWakeSource ||
+                 st.last_reason == ArmcpuWakeTimer || st.last_reason == ArmcpuWakePowerdown) &&
+                !coverClosedNow) {
+                const char *reason = cover ? "HallCover" : (power ? "PowerButton" : "DeepWake");
                 TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
                             reason, st.last_reason);
                 if (auto *root = ::IOService::getPMRootDomain()) {
