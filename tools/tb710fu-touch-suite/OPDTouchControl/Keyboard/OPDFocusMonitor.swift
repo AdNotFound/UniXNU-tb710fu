@@ -479,6 +479,8 @@ final class OPDFocusMonitor {
         wasScreenLocked = locked
         wasSecureInputActive = IsSecureEventInputEnabled()
         invalidateSessionRequests()
+        // Includes an early unlock subsequently confirmed on this console.
+        if !locked { keyboard?.desktopAudioRestored() }
     }
 
     func deferKeyboardUnlock() {

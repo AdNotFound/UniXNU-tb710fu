@@ -1296,6 +1296,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
+    func desktopAudioRestored() {
+        guard OPDKeySoundAudioCore.desktopRestored(), directRoutingActive, isVisible else { return }
+        keyView.resumeAudio()
+    }
+
     func start() {
         directRoutingActive = true
         keyView.inputSuspended = bridge?.keyboardInputAvailable != true
@@ -1859,14 +1864,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 calloutPanel.orderFrontRegardless()
             }
 
+            // Arm only PCM preparation in this turn. The next key may arrive
+            // before a queued main-thread callback, or after a new lock request.
+            keyView.resumeAudio()
             let tOrderMs = (CACurrentMediaTime() - tShowStart) * 1000.0
             let gen = visibilityGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.visibilityGeneration == gen else { return }
-                // Start AVAudioEngine strictly AFTER orderFrontRegardless() & off @MainActor (RC1 fix)
-                if self.isVisible {
-                    self.keyView.resumeAudio()
-                }
                 let tCommitMs = (CACurrentMediaTime() - tShowStart) * 1000.0
                 if let p = perfContext {
                     let sinceEventMs = (CACurrentMediaTime() - p.tEventStart) * 1000.0

@@ -815,6 +815,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionBecameActive()
                 if self?.focusMonitor?.isSessionScreenLocked() == false {
+                    self?.kbdController?.desktopAudioRestored()
                     self?.penRefresh?.setLocked(false)
                     self?.telemetry.setDesktopPaused("lock", false)
                 }

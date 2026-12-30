@@ -85,6 +85,12 @@ xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$repo/package/T
 "${swift[@]}" "$kbd/OPDKeyboardEngine.swift" "$root/tests/kbd_engine_swift_test.swift" -o "$tests/keyboard"
 "$tests/keyboard"
 
+# Append the host fixtures so the test can exercise private queue state.
+# The stand-in output nodes are scoped to this executable.
+cat "$kbd/OPDQuickTypeEngine.swift" "$root/tests/key_audio_idle.swift" > "$tests/key-audio.swift"
+"${swift[@]}" -framework AppKit -framework AVFoundation "$tests/key-audio.swift" -o "$tests/key-audio"
+"$tests/key-audio"
+
 "${swift[@]}" -warnings-as-errors -framework CoreAudio "$ui/TB710FUAudio.swift" \
     "$root/tests/audio_settings.swift" -o "$tests/audio-settings"
 "$tests/audio-settings"

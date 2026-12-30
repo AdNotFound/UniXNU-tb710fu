@@ -272,6 +272,14 @@ final class OPDUnlockDaemonClient {
         getCachedAuthDBEnabled() == true && sacSwitchToLoginWindowFn != nil && sacLockScreenImmediateFn != nil
     }
 
+    // Give a running key click a short head start on the native transition.
+    // Its wait counts against the same budget as a subsequent redirect.
+    private static func requestNativeLock() {
+        guard let lock = sacLockScreenImmediateFn else { return }
+        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.025)
+        lock()
+    }
+
     // A direct request must lock now, even if the daemon has not answered yet.
     // Native lock notifications can then redirect this same, still-locked session.
     static func triggerLockScreen() {
@@ -280,12 +288,12 @@ final class OPDUnlockDaemonClient {
         if console == false { return }
         let enabled = getCachedAuthDBEnabled()
         guard console == true, enabled == true, sacSwitchToLoginWindowFn != nil else {
-            sacLockScreenImmediateFn?()
+            requestNativeLock()
             if enabled == nil || console == nil { refreshStatusAsync(redirectFrom: "trigger_lock") }
             return
         }
         if deferSwitchWhileObscured(source: "trigger_lock") {
-            sacLockScreenImmediateFn?()
+            requestNativeLock()
             return
         }
         performLoginWindowSwitch(source: "trigger_lock")
