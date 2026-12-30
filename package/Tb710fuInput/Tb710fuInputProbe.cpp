@@ -57,6 +57,7 @@ extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
+extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
@@ -4061,6 +4062,42 @@ void restoreStandby()
     __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
 }
 
+volatile int32_t gCdcKeepInSleep = 1;
+struct {
+    int32_t soc0, mv0, ma0, ext0;
+    uint32_t pending;
+    char text[128];
+} gSleepDrain = {0, 0, 0, 0, 0, "none"};
+
+void sleepDrainBegin()
+{
+    if (native_battery_stats) {
+        gSleepDrain.soc0 = native_battery_stats[1];
+        gSleepDrain.mv0 = native_battery_stats[2];
+        gSleepDrain.ma0 = native_battery_stats[3];
+        gSleepDrain.ext0 = (native_battery_stats[5] >> 1) & 1;
+    }
+    __atomic_store_n(&gSleepDrain.pending, 1u, __ATOMIC_RELEASE);
+}
+
+void sleepDrainEnd()
+{
+    if (!__atomic_exchange_n(&gSleepDrain.pending, 0u, __ATOMIC_ACQ_REL)) return;
+    uint64_t hz = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    const uint64_t ms = hz ? ((armcpu_sleep_stats.asleep_ticks * 1000ull) / hz) : 0ull;
+    const int32_t soc1 = native_battery_stats ? native_battery_stats[1] : -1;
+    const int32_t mv1 = native_battery_stats ? native_battery_stats[2] : 0;
+    const int32_t ma1 = native_battery_stats ? native_battery_stats[3] : 0;
+    const int32_t ext1 = native_battery_stats ? ((native_battery_stats[5] >> 1) & 1) : -1;
+    snprintf(gSleepDrain.text, sizeof(gSleepDrain.text),
+             "ms=%llu cdc=%d soc=%d->%d mv=%d->%d ma=%d->%d ext=%d->%d",
+             (unsigned long long)ms, __atomic_load_n(&gCdcKeepInSleep, __ATOMIC_RELAXED),
+             gSleepDrain.soc0, soc1, gSleepDrain.mv0, mv1, gSleepDrain.ma0, ma1,
+             gSleepDrain.ext0, ext1);
+    TB710FU_LOG("drain: %s\n", gSleepDrain.text);
+}
+
 const armcpu_sleep_board gStandbyBoard = {
     prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
 };
@@ -4078,13 +4115,16 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_pairing_set(0);
         tb710fu_pen_dock_suspend(1);
         (void)tb710fu_backlight_power(false);
+        sleepDrainBegin();
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
-        if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
+        if (tb710fu_cdc_sleep_suspend && !__atomic_load_n(&gCdcKeepInSleep, __ATOMIC_ACQUIRE))
+            tb710fu_cdc_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
+        __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
         kbd_set_sleeping(false);
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
@@ -4104,6 +4144,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        sleepDrainEnd();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -4229,6 +4270,7 @@ void keys_loop(void)
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
             if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+            sleepDrainEnd();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;
@@ -5229,6 +5271,23 @@ extern "C" int tb710fu_no_sleep_get(void)
 extern "C" void tb710fu_no_sleep_set(int enabled)
 {
     __atomic_store_n(&gNoSleepEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+extern "C" int tb710fu_cdc_keep_in_sleep_get(void)
+{
+    return __atomic_load_n(&gCdcKeepInSleep, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" void tb710fu_cdc_keep_in_sleep_set(int enabled)
+{
+    __atomic_store_n(&gCdcKeepInSleep, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+extern "C" size_t tb710fu_sleep_drain_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0u;
+    int n = snprintf(dst, capacity, "%s", gSleepDrain.text);
+    return n > 0 ? ((size_t)n < capacity ? (size_t)n : capacity - 1u) : 0u;
 }
 
 extern "C" uint32_t tb710fu_pen_activity(void)

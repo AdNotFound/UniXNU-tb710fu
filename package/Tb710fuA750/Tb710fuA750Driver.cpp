@@ -1969,15 +1969,18 @@ void dcvsWorker(void *, wait_result_t)
         gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
-        // Background compute still scales on real GPU busy time.
-        const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
-                                     ? policy.gpuFloor
-                                     : ((screenOn && extended && ok && fenceAgeNs <= timing.fenceNs) ? 4u : timing.idleFloor);
-        idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
+        // Only real touch or Performance-mode continuous rendering raises the full
+        // interaction floor; passive video/web compositing stays near idle OPP.
+        const unsigned uiFloor = (!screenOn || !extended || !ok)
+                                     ? timing.idleFloor
+                                     : ((touchBoost || (mode == TbPower::Performance && dispBoost))
+                                            ? policy.gpuFloor
+                                            : ((dispBoost && mode == TbPower::Balanced) ? 2u : timing.idleFloor));
+        idleSleepMs = (extended && (touchBoost || (mode == TbPower::Performance && dispBoost)) && !cooling)
                           ? 6u
                           : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && effPct < 3u && fenceAgeNs >= timing.idlePollNs)
                                  ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
-                                 : ((stockDvfs == 1u) ? 16u : 32u));
+                                 : (!screenOn ? 1000u : ((stockDvfs == 1u) ? 16u : 32u)));
         // Dynamically glide into the 680-770 MHz sweet spot (lvl 8-10) during
         // active 3D gaming so GPU never drops to 578-629 MHz (>8 ms frame misses)
         // while staying below 903 MHz waste heat unless real GPU load >= 72%.
