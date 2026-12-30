@@ -150,6 +150,25 @@ struct tb710fu_cdc_poll_state {
     unsigned idle_ticks;
 };
 
+static inline int tb710fu_cdc_idle_ready(const struct tb710fu_dwc3 *d,
+        uint64_t events_before, int pending)
+{
+    return !pending && d->running &&
+        !d->failed && !d->configured && !d->dtr && !d->notification_pending &&
+        !d->pending_address_valid && !d->pending_configuration_valid && !d->pending_dtr_valid &&
+        !tb710fu_cdc_reclaim_active(d, events_before);
+}
+
+// A missed plug notification must add at most one extra 20 ms interval.
+// Apply this only after the original cold/recovery/SETUP decisions.
+static inline unsigned tb710fu_cdc_detached_ms(const struct tb710fu_dwc3 *d,
+        unsigned base_ms, uint64_t events_before, int detached, int dark, int pending)
+{
+    if (base_ms == 20u && detached && dark &&
+        tb710fu_cdc_idle_ready(d, events_before, pending)) return 40u;
+    return base_ms;
+}
+
 // Zero means the original 100 us enumeration delay. After reclaim, only
 // an armed, quiet port may back off to 20 ms. In particular, EP0 progress
 // and cancellation deadlines count polls even before CONNECT_DONE.

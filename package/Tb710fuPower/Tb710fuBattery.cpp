@@ -128,6 +128,9 @@ class Tb710fuBattery : public IOPMPowerSource {
     uint32_t ucsiPending = 0;
     bool ucsiEnabled = true;
     bool usbNotice = false, usbOnline = false;
+    bool cdcStatusFresh = false, cdcInputOffline = false;
+    bool cdcRechecked = false;
+    uint32_t cdcRechecks = 0;
     unsigned usbMv = 0;  // from the last complete battery cycle, never a partial update
     uint32_t sdpLimit = 0;
     bool autoSdp = true;
@@ -306,7 +309,13 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (tb710fu_power_link_send(link, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
     }
+    void updateCdcHint() {
+        tb710fu_cdc_detached_hint(wasUp && ucsiEnabled && !ucsiPending && !usbNotice &&
+                                 cdcStatusFresh && cdcInputOffline && ucsi_idle_detached(&ucsi));
+    }
     void reportUcsi() {
+        if (!ucsi.status_valid) cdcStatusFresh = false;
+        updateCdcHint();
         if (!ucsi.status_valid && (bm.usb_source || bm.usb_detached)) {
             bm.usb_source = bm.usb_detached = 0;
             tb710fu_battmgr_usb_changed(&bm);
@@ -376,10 +385,26 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (n) sendUcsi(out, n);
         else reportPd();
     }
+    // A CCI notification without a connector number revokes freshness but
+    // does not start GET_CONNECTOR_STATUS. Borrow one complete battery cycle
+    // to revalidate an otherwise idle, detached port. Never call from the
+    // notification or ACK paths: a PPM may notify about our own completion.
+    void recheckCdc(bool offline, uint32_t phase) {
+        if (phase != kCdcPollNeedProof || !offline || cdcStatusFresh || cdcRechecked ||
+            !wasUp || !ucsiEnabled || ucsiPending || usbNotice || ucsi.pdo_quarantined ||
+            !ucsi_idle_detached(&ucsi)) return;
+        cdcRechecked = true;
+        ++cdcRechecks;
+        recheckContract();
+    }
     void receiveUcsi(const uint8_t *data, uint32_t length) {
         if (!wasUp || !ucsiEnabled || length < 12 || ucsi.state == kUcsiFailed) return;
         const uint32_t opcode = ucsi_get32(data + 8);
         if (opcode == kUcsiOpNotify) {
+            // Revoke even if a write is in flight and the notification must
+            // be deferred. Only a subsequent status read may restore it.
+            cdcStatusFresh = false;
+            updateCdcHint();
             if (!ucsi_notify_ready(&ucsi, ucsiPending)) return;
         } else {
             if (!ucsi_expected_reply(ucsiPending, data, length)) return;
@@ -405,6 +430,9 @@ class Tb710fuBattery : public IOPMPowerSource {
         const bool supplyChanged = statusRead && (firstStatus || ucsi.change_read ||
             ((ucsi.status ^ prior) & (0x1fu << 16)) || rdo != ucsi.rdo);
         if (statusRead) {
+            // An optional read, including our own, cannot rearm its budget.
+            if (!ucsi.refreshing) cdcRechecked = false;
+            cdcStatusFresh = true;
             bm.usb_source = ucsi_power_role(&ucsi) == kUcsiPowerSource;
             bm.usb_detached = ucsi_power_role(&ucsi) == kUcsiPowerDetached;
             usbNotice = false;
@@ -460,6 +488,8 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
     void reportInput(const Tb710fuBatterySnapshot &s) {
         usbOnline = s.usb_input_status >= BmInputNoVoltage;
+        cdcInputOffline = s.usb_input_status == BmInputOffline;
+        updateCdcHint();
         usbMv = static_cast<unsigned>(s.adapter_mv);
         setProperty("Tb710fuUsbInputStatus", static_cast<uint32_t>(s.usb_input_status), 32);
         setProperty("Tb710fuUsbInputPowerValid", s.usb_power_valid ? kOSBooleanTrue : kOSBooleanFalse);
@@ -492,14 +522,20 @@ class Tb710fuBattery : public IOPMPowerSource {
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        const uint32_t cdcPhase = tb710fu_cdc_poll_status();
         if (bm.valid & (1u << BmUsbOnline)) {
             if (!s.external) ucsi.source_pdo = 0;
             if (usbNotice || (!usbOnline && s.usb_input_status >= BmInputNoVoltage &&
                               !ucsi.source_pdo && ucsi.state == kUcsiReady)) {
                 usbNotice = false;
                 recheckContract();
+            } else {
+                recheckCdc(s.usb_input_status == BmInputOffline, cdcPhase);
             }
         }
+        setProperty("Tb710fuCdcPollState", cdcPhase, 32);
+        setProperty("Tb710fuCdcStatusFresh", cdcStatusFresh ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("Tb710fuCdcRechecks", cdcRechecks, 32);
         if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
             const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
             IOSimpleLockLock(lock);
@@ -545,6 +581,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         // A diagnostic, not a persistent power-source setting. Keeping it
         // out of the PS dictionary lets a later missing GET retire the key.
         optionalReading("ChargeControlLimit", s.ctrl_limit_ua >= 1000 ? s.ctrl_limit_ua / 1000 : -1);
+        setProperty("Tb710fuCdcDarkWaits", (uint64_t)tb710fu_cdc_dark_waits(), 32);
         setProperty("Tb710fuUsbSession", (uint64_t)bm.usb_session, 32);
         setProperty("Tb710fuUsbLimitSets", (uint64_t)bm.limit_sets, 32);
         setProperty("Tb710fuUsbLimitTries", (uint64_t)bm.limit_tries, 32);
@@ -629,6 +666,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->refresh->cancelTimeout();
                 self->ucsiPending = 0;
                 self->ucsi = {};
+                self->cdcRechecked = false;
                 self->altmode = {};
                 self->resetBatteryLink();
                 self->reportSubscription();
@@ -711,6 +749,8 @@ class Tb710fuBattery : public IOPMPowerSource {
             const int result = tb710fu_battmgr_receive(&self->bm, data, length);
             if (usbEvents != self->bm.usb_events) {
                 self->usbNotice = true;
+                self->cdcStatusFresh = false;
+                self->cdcRechecked = false;
                 self->ucsi.source_pdo = 0;
                 self->reportUcsi();
                 self->invalidateInput();

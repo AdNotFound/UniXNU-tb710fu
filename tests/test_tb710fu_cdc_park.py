@@ -22,6 +22,7 @@ class CdcParkTests(unittest.TestCase):
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "CdcUsbPower.h"
 typedef void *event_t;
 enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL, NSEC_PER_MSEC };
 static uint64_t now, limit;
@@ -96,7 +97,19 @@ static void retain_sleep(void) {
     assert(cdc_park_status(kCdcSleep) == 1);
     during_wait = tb710fu_cdc_sleep_resume;
 }
+static void revoke_hint(void) { tb710fu_cdc_detached_hint(0); }
+static void cable_bounce(void) { revoke_hint(); tb710fu_cdc_detached_hint(1); }
 int main(void) {
+    assert(tb710fu_cdc_poll_status() == kCdcPollStarting);
+    cdc_poll_phase(kCdcPollNeedProof);
+    assert(tb710fu_cdc_poll_status() == kCdcPollNeedProof);
+    gCdcPark = kCdcHost | kCdcSleep;
+    assert(tb710fu_cdc_poll_status() == kCdcPollHost);
+    gCdcPark = kCdcSleep | kCdcParked;
+    assert(tb710fu_cdc_poll_status() == kCdcPollSleep);
+    gCdcWorkerStopped = 1;
+    assert(tb710fu_cdc_poll_status() == kCdcPollStopped);
+    gCdcPark = gCdcWorkerStopped = 0;
     gUsbSession = 41;
     // No running worker, startup in progress, or CDC disabled.
     gSmmuSettled = 0;
@@ -105,10 +118,10 @@ int main(void) {
     assert(tb710fu_cdc_yield_to_host() && !waits);
     tb710fu_cdc_reclaim_from_host();
     enabled = gSmmuSettled = gCdcNeedsPark = 1;
-    cdc_wait_poll(20);
+    cdc_wait_poll(20, 0);
     assert(now == 20);
     during_wait = request_host;
-    cdc_wait_poll(20);
+    cdc_wait_poll(20, 0);
     assert(now == 20 && clears == 1 && !tb710fu_cdc_usb_session());
     // Cancel before and during wait registration. The parked worker
     // must never block after its last owner has already gone.
@@ -159,6 +172,23 @@ int main(void) {
         }
         assert(!gCdcPark);
     }
+    tb710fu_cdc_detached_hint(1);
+    const unsigned cable = gCdcCableEpoch, prev = clears, old = poll_wakes;
+    tb710fu_cdc_detached_hint(1);
+    assert((cable & 1u) && cable == gCdcCableEpoch);
+    cdc_wait_poll(40, cable);
+    assert(tb710fu_cdc_dark_waits() == 1);
+    revoke_hint();
+    cdc_wait_poll(40, cable);
+    assert(clears == prev + 1 && poll_wakes == old + 1);
+    tb710fu_cdc_detached_hint(1);
+    during_wait = cable_bounce;
+    cdc_wait_poll(40, gCdcCableEpoch);
+    assert(clears == prev + 2 && poll_wakes == old + 2 && (gCdcCableEpoch & 1u));
+    assert(tb710fu_cdc_dark_waits() == 1);
+    on_block = revoke_hint;
+    cdc_wait_poll(40, gCdcCableEpoch);
+    assert(poll_wakes == old + 3 && tb710fu_cdc_dark_waits() == 2);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,7 +198,7 @@ int main(void) {
             compiler = shlex.split(os.environ.get("CC", "cc"))
             flags = shlex.split(os.environ.get("CFLAGS", ""))
             subprocess.run([*compiler, *flags, "-std=c11", "-UNDEBUG", "-Wall", "-Wextra",
-                            "-Werror", str(src), "-o", str(exe)], check=True)
+                            "-Werror", "-I", str(CDC.parent), str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=10)
 
 

@@ -12,6 +12,122 @@ POWER = Path(__file__).resolve().parents[1] / "package/Tb710fuPower"
 
 
 class BatteryPublication(unittest.TestCase):
+    def test_cdc_detach_after_empty_notification(self):
+        """Revoke on notify, re-read once at idle, and still await the actual ACK."""
+        source = (POWER / "Tb710fuBattery.cpp").read_text(encoding="utf-8")
+        model = Path(__file__).with_name("tb710fu_ucsi_test.cpp").read_text(encoding="utf-8")
+        code = r"""
+#include "QcomUcsi.h"
+#include "CdcUsbPower.h"
+#include <cassert>
+#include <vector>
+""" + model[model.index("struct Ppm {"):model.index("static void run(")] + r"""
+struct Port {
+    bool wasUp=true, ucsiEnabled=true, usbNotice=false;
+    bool cdcStatusFresh=true, cdcInputOffline=true, cdcRechecked=false, hint=false;
+    uint32_t cdcRechecks=0, ucsiPending=0;
+    QcomUcsi ucsi{};
+    Ppm ppm{};
+    struct { bool usb_source=false, usb_detached=true; } bm;
+    Port *ucsiTimer=this;
+    int link=1, pumps=0;
+    void (*tb710fu_otg_ucsi_update)(int,int,int,uint32_t)=nullptr;
+    void setTimeoutMS(unsigned ms) { assert(ms==5000); }
+    void cancelTimeout() {}
+    void reportPd() {}
+    void reportUcsi() { updateCdcHint(); }
+    void tb710fu_battmgr_usb_changed(void *) {}
+    void invalidateInput() { cdcInputOffline=false; }
+    void pump() { ++pumps; }
+    void tb710fu_cdc_detached_hint(int value) { hint=value; }
+    int tb710fu_power_link_send(int,const uint8_t *p,uint32_t n) {
+        assert(!ucsiPending && n>=12);
+        if (ucsi_get32(p+8)==kUcsiOpWrite) ppm.write(ucsi_get32(p+12+kUcsiOffControl));
+        return 0;
+    }
+""" + source[source.index("    void updateCdcHint()"):source.index("    void reportUcsi()")] + \
+            source[source.index("    void sendUcsi("):source.index("    static void ucsiAction(")] + r"""
+    void notify() {
+        const uint32_t a[]={QCOM_UCSI_OWNER,1,kUcsiOpNotify};
+        receiveUcsi(reinterpret_cast<const uint8_t *>(a),sizeof(a));
+        assert(!hint);
+    }
+    void reply(bool rejected=false) {
+        if (ucsiPending==kUcsiOpWrite) {
+            const uint32_t a[]={QCOM_UCSI_OWNER,1,kUcsiOpWrite,rejected?1u:0u};
+            receiveUcsi(reinterpret_cast<const uint8_t *>(a),sizeof(a));
+        } else {
+            assert(ucsiPending==kUcsiOpRead && !rejected);
+            uint8_t data[QCOM_UCSI_MAX_MESSAGE];
+            auto n=ppm.readAnswer(data);
+            receiveUcsi(data,n);
+        }
+    }
+    void start(unsigned bytes) {
+        ppm.buffer=ucsi.buffer_bytes=bytes;
+        ppm.rdo=0;
+        ucsi.status_reads=16; ucsi.status_valid=1; ucsi.state=kUcsiReady;
+        updateCdcHint(); assert(hint);
+        notify(); reply();
+        assert(!hint && !cdcStatusFresh && ucsi_idle_detached(&ucsi));
+    }
+};
+int main() {
+    for (unsigned mask = 0; mask < 64; ++mask) {
+        Port gate;
+        gate.ucsi.status_reads = 1;
+        gate.ucsi.status_valid = 1;
+        gate.ucsi.state = kUcsiReady;
+        gate.wasUp = !(mask & 1);
+        gate.ucsiEnabled = !(mask & 2);
+        gate.ucsiPending = mask & 4;
+        gate.usbNotice = mask & 8;
+        gate.cdcStatusFresh = !(mask & 16);
+        gate.cdcInputOffline = !(mask & 32);
+        gate.updateCdcHint();
+        assert(gate.hint == !mask);
+    }
+    for (auto bytes : {48u, unsigned(QCOM_UCSI_V2_BUFFER)}) {
+        Port p; p.start(bytes);
+        for (unsigned i=0; i<=kCdcPollNoPanel; ++i)
+            if (i!=kCdcPollNeedProof) p.recheckCdc(true,i);
+        p.recheckCdc(false,kCdcPollNeedProof);
+        p.usbNotice=true; p.recheckCdc(true,kCdcPollNeedProof); p.usbNotice=false;
+        p.ucsi.pdo_quarantined=true; p.recheckCdc(true,kCdcPollNeedProof); p.ucsi.pdo_quarantined=false;
+        p.notify(); p.recheckCdc(true,kCdcPollNeedProof); p.reply();
+        assert(!p.cdcRechecks && p.ppm.log.empty() && !p.hint);
+        p.recheckCdc(true,kCdcPollNeedProof);
+        assert(p.cdcRechecks==1 && p.ppm.last==kUcsiStatus && !p.hint);
+        p.reply(); p.reply();
+        assert(!p.hint && p.ppm.last==kUcsiAckCommand && p.ucsi.status_reads==17);
+        p.reply(); p.reply();
+        assert(!p.pumps && p.hint && p.ppm.log.size()==2);
+        for (unsigned i=0; i<40; ++i) {
+            p.notify(); p.reply(); p.recheckCdc(true,kCdcPollNeedProof);
+        }
+        assert(!p.hint && p.cdcRechecks==1 && p.ppm.log.size()==2);
+        p.ppm.pending=2; p.notify(); p.reply(); p.reply(); p.reply(); p.reply(); p.reply();
+        assert(p.pumps==1 && p.ppm.last==kUcsiAckChange && !p.cdcRechecked);
+        Port reject; reject.start(bytes);
+        reject.recheckCdc(true,kCdcPollNeedProof); reject.reply(true);
+        reject.recheckCdc(true,kCdcPollNeedProof);
+        assert(!reject.hint && reject.cdcRechecks==1 && !reject.ucsiPending);
+        Port plugged; plugged.start(bytes); plugged.ppm.status=1u<<19;
+        plugged.recheckCdc(true,kCdcPollNeedProof);
+        plugged.reply(); plugged.reply(); plugged.reply(); plugged.reply();
+        assert(!plugged.hint && plugged.ucsi.connected && plugged.pumps==1);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = Path(tmp) / "cdc_notice.cpp"
+            cpp.write_text(code, encoding="utf-8")
+            exe = cpp.with_suffix(".exe")
+            cxx = shlex.split(os.getenv("CXX", "c++")) + shlex.split(os.getenv("CXXFLAGS", ""))
+            subprocess.run([*cxx, "-std=c++17", "-UNDEBUG", "-I", str(POWER), "-I",
+                            str(POWER.parent / "Tb710fuUsbCdc"), str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=10)
+
     def test_battery_data_snapshot(self):
         source = (POWER / "Tb710fuBattery.cpp").read_text(encoding="utf-8")
         codec = (POWER / "Tb710fuBattmgr.c").read_text(encoding="utf-8")
@@ -91,6 +207,8 @@ struct Power {
     Tb710fuBattmgr bm{};
     Values data, staged, top;
     std::map<std::string, uint64_t> diagnostics;
+    uint32_t waits = UINT32_MAX;
+    uint32_t tb710fu_cdc_dark_waits() const { return waits; }
     bool setProperty(const char *key, uint64_t value, unsigned bits) {
         assert(bits == 32 && value <= UINT32_MAX);
         diagnostics[key] = value;
@@ -136,6 +254,7 @@ int main() {
     p.bm.limit_tries = 3;
     p.bm.limit_result = -1;
     p.publish();
+    CHECK(p.diagnostics.at("Tb710fuCdcDarkWaits") == UINT32_MAX);
     CHECK(p.diagnostics.at("Tb710fuUsbSession") == 7);
     CHECK(p.diagnostics.at("Tb710fuUsbLimitSets") == 2);
     CHECK(p.diagnostics.at("Tb710fuUsbLimitTries") == 3);
@@ -153,7 +272,9 @@ int main() {
     const unsigned before = p.capacityUpdates;
     p.bm.valid &= ~(1u << BmCapacity);
     p.bm.limit_result = 0;
+    p.waits = 0;
     p.publish();
+    CHECK(p.diagnostics.at("Tb710fuCdcDarkWaits") == 0);
     CHECK(p.diagnostics.at("Tb710fuUsbLimitResult") == 0);
     CHECK(p.capacityUpdates == before && p.percent == 73 && !p.data.count("StateOfCharge"));
     read(BmCapacity, 7320);
