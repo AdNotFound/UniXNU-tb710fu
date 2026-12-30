@@ -4083,6 +4083,8 @@ uint32_t gWakeByPower;
 uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
 uint32_t gStandbyCoverOpenCnt;
+uint32_t gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
+uint32_t gKeepChanges;
 
 void prepareStandby()
 {
@@ -4144,6 +4146,7 @@ int checkStandbyPower(uint32_t intid)
 void restoreStandby()
 {
     if (tb710fu_lpm_exit_masked) tb710fu_lpm_exit_masked();
+    __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELAXED);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTorchBoardRestored, true, __ATOMIC_RELEASE);
@@ -4197,6 +4200,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
+        __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(true);
         torchPark(false);
         // Quiesce in the blocking PM callback, before masked standby entry.
@@ -4223,6 +4227,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gStandbyCancelled, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
@@ -4237,6 +4242,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
+        __atomic_add_fetch(&gStandbyPowered, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
         torchResume();
         tb710fu_pen_dock_suspend(0);
@@ -4443,6 +4449,7 @@ void keys_loop(void)
                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
+                    __atomic_add_fetch(&gStandbyRequests, 1u, __ATOMIC_RELAXED);
                     (void)root->receivePowerNotification(kIOPMSleepNow);
                 }
             }
@@ -5372,7 +5379,32 @@ extern "C" int tb710fu_no_sleep_get(void)
 
 extern "C" void tb710fu_no_sleep_set(int enabled)
 {
-    __atomic_store_n(&gNoSleepEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    const int value = enabled ? 1 : 0;
+    if (__atomic_exchange_n(&gNoSleepEnabled, value, __ATOMIC_ACQ_REL) != value)
+        __atomic_add_fetch(&gKeepChanges, 1u, __ATOMIC_RELEASE);
+}
+
+extern "C" size_t tb710fu_standby_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    uint32_t edges = 0, failures = 0;
+    uint64_t awake = 0, dark = 0;
+    const int off = tb710fu_backlight_snapshot(&edges, &awake, &dark, &failures);
+    if (off < 0) return 0;
+    const int n = snprintf(dst, capacity,
+        "v=1 off=%d edges=%u awake_ms=%llu dark_ms=%llu failures=%u keep=%d keep_changes=%u "
+        "ready=%u setup_err=%d requests=%u will=%u cancel=%u entries=%u restores=%u powered=%u phase=%u reason=%u",
+        off, edges, (unsigned long long)awake, (unsigned long long)dark, failures,
+        tb710fu_no_sleep_get(), __atomic_load_n(&gKeepChanges, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE),
+        (int)__atomic_load_n(&gStandbyFail, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gStandbyRequests, __ATOMIC_RELAXED),
+        __atomic_load_n(&gStandbyWill, __ATOMIC_RELAXED),
+        __atomic_load_n(&gStandbyCancelled, __ATOMIC_RELAXED),
+        armcpu_sleep_stats.entries, __atomic_load_n(&gStandbyRestored, __ATOMIC_RELAXED),
+        __atomic_load_n(&gStandbyPowered, __ATOMIC_RELAXED),
+        armcpu_sleep_stats.phase, armcpu_sleep_stats.last_reason);
+    return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
 }
 
 extern "C" bool tb710fu_touch_has_fw(void)
