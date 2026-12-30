@@ -1,23 +1,77 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import Combine
 import Foundation
+import Security
 import ServiceManagement
 import notify
 
 enum OPDAudioIdleStatus: Equatable, Sendable {
-    case off, pending, enabled, unavailable
+    case off, ready, pending, enabled, unavailable
 
     var title: String {
         switch self {
         case .off: return "已关闭"
+        case .ready: return "尚无注册记录，开启时申请系统批准"
         case .pending: return "等待系统批准，尚未启用"
         case .enabled: return "已获系统批准"
-        case .unavailable: return "不可用，请检查控制中心是否完整安装"
+        case .unavailable: return "无法核验音频助手或系统状态，请刷新或重新安装"
         }
     }
 
     func accepts(_ enable: Bool) -> Bool {
-        enable ? self == .off : self == .enabled || self == .pending
+        enable ? self == .off || self == .ready : self == .enabled || self == .pending
+    }
+
+    var canToggle: Bool { self == .enabled || accepts(true) }
+}
+
+enum OPDAudioIdlePackage {
+    static let label = "org.unixnu.opd-audio-idle"
+    static let program = "Contents/MacOS/tb710fu-audiomxd-guard"
+    static let plistName = label + ".plist"
+
+    // A first lookup on macOS 27 can return notFound for a missing BTM
+    // record even after parsing the embedded daemon's plist. Verify the
+    // actual files separately. Only ServiceManagement can grant approval.
+    static func resolve(_ value: SMAppService.Status, intact: @autoclosure () -> Bool) -> OPDAudioIdleStatus {
+        switch value {
+        case .notFound: return intact() ? .ready : .unavailable
+        case .notRegistered: return intact() ? .off : .unavailable
+        case .requiresApproval: return .pending
+        case .enabled: return .enabled
+        @unknown default: return .unavailable
+        }
+    }
+
+    static func matches(_ plist: [String: Any]) -> Bool {
+        plist["Label"] as? String == label && plist["Program"] == nil &&
+        plist["BundleProgram"] as? String == program &&
+        plist["ProgramArguments"] as? [String] == ["tb710fu-audiomxd-guard", "--guard"]
+    }
+
+    static func intact() -> Bool {
+        let root = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        let file = root.appendingPathComponent("Contents/Library/LaunchDaemons/" + plistName)
+        let helper = root.appendingPathComponent(program)
+        guard Bundle.main.bundleIdentifier == "org.unixnu.OPDTouchControl",
+              file.resolvingSymlinksInPath().path == file.path,
+              helper.resolvingSymlinksInPath().path == helper.path,
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              (try? helper.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              FileManager.default.isExecutableFile(atPath: helper.path),
+              let data = try? Data(contentsOf: file),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              matches(dict) else { return false }
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(root as CFURL, [], &code) == errSecSuccess, let code else { return false }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckNestedCode), nil) == errSecSuccess
+    }
+
+    // Read-only. Never register services on launch or from the command line.
+    static func diagnostic() -> String {
+        let value = SMAppService.daemon(plistName: plistName).status
+        let valid = intact()
+        return "service=\(value.rawValue) package=\(valid ? 1 : 0) state=\(resolve(value, intact: valid))"
     }
 }
 
@@ -29,16 +83,10 @@ protocol OPDAudioIdleSystem: Sendable {
 // Keep ServiceManagement's synchronous calls off the UI thread. Nothing is
 // registered, inspected or opened when OPD starts or a preview is constructed.
 private actor OPDAudioIdleDaemon: OPDAudioIdleSystem {
-    private lazy var daemon = SMAppService.daemon(plistName: "org.unixnu.opd-audio-idle.plist")
+    private lazy var daemon = SMAppService.daemon(plistName: OPDAudioIdlePackage.plistName)
 
     func status() -> OPDAudioIdleStatus {
-        switch daemon.status {
-        case .notRegistered: return .off
-        case .requiresApproval: return .pending
-        case .enabled: return .enabled
-        case .notFound: return .unavailable
-        @unknown default: return .unavailable
-        }
+        OPDAudioIdlePackage.resolve(daemon.status, intact: OPDAudioIdlePackage.intact())
     }
 
     func setRegistered(_ enable: Bool) throws {
@@ -103,6 +151,7 @@ final class OPDAudioIdleService: ObservableObject {
         return Task { @MainActor [self] in
             defer { busy = false }
             var cancelled = false
+            var errorCode: Int?
             // System Settings may already have changed the registration.
             if let enable, await system.status().accepts(enable) {
                 do {
@@ -112,6 +161,7 @@ final class OPDAudioIdleService: ObservableObject {
                     cancelled = true
                 } catch {
                     let failure = error as NSError
+                    errorCode = failure.code
                     cancelled = failure.domain == NSCocoaErrorDomain && failure.code == NSUserCancelledError
                         || failure.domain == NSOSStatusErrorDomain && failure.code == -60006 // errAuthorizationCanceled
                         || Task.isCancelled
@@ -127,7 +177,9 @@ final class OPDAudioIdleService: ObservableObject {
             if latest != status { status = latest }
             guard let enable, latest.accepts(enable) else { return }
             if cancelled { issue = "操作已取消。" }
-            else { issue = enable ? "系统未能注册后台服务，请重试。" : "系统未能移除后台服务，请重试。" }
+            else if let errorCode {
+                issue = enable ? "系统未能注册音频助手（错误 \(errorCode)）。" : "系统未能移除音频助手（错误 \(errorCode)）。"
+            } else { issue = "系统尚未确认变更，请刷新状态。" }
         }
     }
 }

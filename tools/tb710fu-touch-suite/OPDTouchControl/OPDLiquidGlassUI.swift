@@ -1151,6 +1151,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 struct OPDTouchControlMain {
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--audio-idle-status" {
+            print(OPDAudioIdlePackage.diagnostic())
+            return
+        }
         if args.count >= 3 && args[1] == "--set-mode" {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.SetMode", object: args[2]); return
         }

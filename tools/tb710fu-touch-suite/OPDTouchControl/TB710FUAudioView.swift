@@ -113,7 +113,7 @@ private struct OPDAudioIdleSection: View {
                 }
             }
             .toggleStyle(.switch)
-            .disabled(service.busy || (service.status != .enabled && service.status != .off))
+            .disabled(service.busy || service.status?.canToggle != true)
             if service.status == .pending {
                 HStack {
                     Button("打开登录项设置") { service.openLoginItems() }

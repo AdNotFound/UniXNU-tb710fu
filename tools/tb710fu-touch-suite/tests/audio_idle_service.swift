@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // No ServiceManagement registration, notification posts, settings UI or HAL.
 import Foundation
+import ServiceManagement
 
 @MainActor
 private final class IdleSystemFixture: OPDAudioIdleSystem {
@@ -29,6 +30,34 @@ private final class IdleSystemFixture: OPDAudioIdleSystem {
 @main
 struct AudioIdleServiceTest {
     @MainActor static func main() async {
+        let valid: [String: Any] = [
+            "Label": "org.unixnu.opd-audio-idle",
+            "BundleProgram": "Contents/MacOS/tb710fu-audiomxd-guard",
+            "ProgramArguments": ["tb710fu-audiomxd-guard", "--guard"]
+        ]
+        precondition(OPDAudioIdlePackage.matches(valid))
+        for key in ["Label", "BundleProgram", "Program", "ProgramArguments"] {
+            var wrong = valid
+            wrong[key] = "/tmp/unrelated"
+            precondition(!OPDAudioIdlePackage.matches(wrong))
+        }
+        precondition(OPDAudioIdlePackage.resolve(.notFound, intact: false) == .unavailable)
+        precondition(OPDAudioIdlePackage.resolve(.notRegistered, intact: false) == .unavailable)
+        precondition(OPDAudioIdlePackage.resolve(.notRegistered, intact: true) == .off)
+        precondition(OPDAudioIdlePackage.resolve(.enabled, intact: false) == .enabled)
+        precondition(OPDAudioIdlePackage.resolve(.requiresApproval, intact: false) == .pending)
+        let first = IdleSystemFixture()
+        first.actual = OPDAudioIdlePackage.resolve(.notFound, intact: true)
+        let ui = OPDAudioIdleService(system: first, release: {}, openSettings: {})
+        await ui.refresh()?.value
+        precondition(ui.status == .ready && first.changes.isEmpty && ui.setEnabled(false) == nil)
+        first.change = { _ in throw NSError(domain: NSOSStatusErrorDomain, code: 12345) }
+        await ui.setEnabled(true)?.value
+        precondition(ui.issue?.contains("12345") == true && ui.status == .ready)
+        first.change = { _ in first.actual = .pending }
+        await ui.setEnabled(true)?.value
+        precondition(ui.status == .pending && first.changes == [true, true] && ui.issue == nil)
+        print("PASS audio first registration: missing record, damaged package, explicit click, rejection and approval")
         let system = IdleSystemFixture()
         var releases = 0, opens = 0
         let service = OPDAudioIdleService(system: system, release: { releases += 1 },
