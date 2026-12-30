@@ -38,10 +38,16 @@ struct Timer {
     }
 };
 """,
-            part("Tb710fuAudioService.h", "static constexpr uint32_t kTickMs", ";") + ";",
+            part("Tb710fuAudioService.h", "static constexpr uint32_t kTickMs", "static constexpr uint32_t kRing"),
             part("Tb710fuAudioEngine.c", "void tb710fu_graph_retire_reads(", "/* ARM Device mappings"),
             r"""
+using IOTimerEventSource = Timer;
+uint32_t audioIdleArms;
 struct Tb710fuAudioDevice {
+    bool idleArmed = false, inbox = false;
+    unsigned stage = Tb710fuAudioStreaming;
+    void startActiveTick();
+    void scheduleTick(IOTimerEventSource *);
     Tb710fuAudioGraph graph{};
     Tb710fuAudioSharedHeader header{}, *sharedHeader = &header;
     bool *stateLock = &stateHeld, *ringLock = &ringHeld, link = true;
@@ -53,11 +59,13 @@ struct Tb710fuAudioDevice {
     bool linkReady();
     int startStop(uint32_t, uint32_t);
     void rearm() {
-        auto *sender = tick;
         IOLockLock(stateLock);
+        scheduleTick(tick);
+        IOLockUnlock(stateLock);
+    }
+};
 """,
-            part(driver, "    // Serialize rearming with startStop", "    // Publish the transition outside"),
-            "    }\n};",
+            part(driver, "void Tb710fuAudioDevice::scheduleTick(", "void Tb710fuAudioDevice::tickOnce("),
             part(driver, "bool Tb710fuAudioDevice::linkReady(", "int Tb710fuAudioDevice::pushPacket("),
             part("Tb710fuAudioService.cpp", "int Tb710fuAudioDevice::startStop(", "int Tb710fuAudioDevice::commitPlayback("),
             r"""
