@@ -57,6 +57,11 @@ extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_sleep_prepare(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_sleep_resume(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_before_sleep(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_enter_masked(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
@@ -4031,10 +4036,28 @@ void prepareStandby()
     gStandbyCoverOpenCnt = 0u;
     gStandbyCoverClosed = (gCoverPin.va != 0u) &&
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+    if (tb710fu_lpm_enter_masked) tb710fu_lpm_enter_masked();
 }
 
 int checkStandbyPower(uint32_t intid)
 {
+    if (intid == 513u) { // PMIC0 SPMI arbiter PDC wake SPI
+        uint8_t value = 0;
+        const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
+        if (rc == 0 && (value & TB710FU_PON_GEN3_KPDPWR) != 0u) {
+            __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+            return 1;
+        }
+        return 0;
+    }
+    if (intid == 240u) { // TLMM summary IRQ (Hall cover open)
+        if (gStandbyCoverClosed && gCoverPin.va != 0u &&
+            (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
+            __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
+            return 1;
+        }
+        return 0;
+    }
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
@@ -4055,6 +4078,7 @@ int checkStandbyPower(uint32_t intid)
 
 void restoreStandby()
 {
+    if (tb710fu_lpm_exit_masked) tb710fu_lpm_exit_masked();
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTorchBoardRestored, true, __ATOMIC_RELEASE);
@@ -4119,7 +4143,9 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend && !__atomic_load_n(&gCdcKeepInSleep, __ATOMIC_ACQUIRE))
             tb710fu_cdc_sleep_suspend();
+        if (tb710fu_a750_sleep_prepare) tb710fu_a750_sleep_prepare();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
+        if (tb710fu_lpm_before_sleep) tb710fu_lpm_before_sleep();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
@@ -4131,6 +4157,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
@@ -4143,6 +4170,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
+        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
         sleepDrainEnd();
         const auto &st = armcpu_sleep_stats;

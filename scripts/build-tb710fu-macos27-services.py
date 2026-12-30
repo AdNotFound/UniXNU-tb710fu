@@ -392,6 +392,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (device / 'package/Tb710fuMinimalACM/MinimalAppleACMRegistry.c', ['-mgeneral-regs-only']),
         (device / 'package/Tb710fuEthernet.cpp', []),
         (device / 'package/Tb710fuCpuFreq.cpp', []),
+        (device / 'package/Tb710fuSleepLpm.cpp', []),
         (device / 'package/Tb710fuWatchdog.cpp', []),
         (device / 'package/Tb710fuRpmhXnu.cpp', []),
         (device / 'package/Tb710fuIris/Tb710fuIrisPower.cpp', []),
