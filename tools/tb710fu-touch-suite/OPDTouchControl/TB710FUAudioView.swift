@@ -4,7 +4,41 @@ import SwiftUI
 
 private actor TBOutputWorker {
     func run(_ action: TBAudioCommand) throws -> TBAudioSnapshot {
-        try action.run(TBSystemOutput())
+        // A device change can take time. Drop a hidden page's queued read,
+        // but always finish an explicit change even if the user leaves.
+        if action == .refresh { try Task.checkCancellation() }
+        return try action.run(TBSystemOutput())
+    }
+}
+
+// The control window stays allocated after close. SwiftUI disappearance
+// alone cannot stop polling, and another OPD window can become key.
+@MainActor
+final class TBOutputRefresh {
+    var pageVisible = false { didSet { reconcile() } }
+    var windowIsKey = false { didSet { reconcile() } }
+    var appActive = false { didSet { reconcile() } }
+    var systemSleeping = false { didSet { reconcile() } }
+    private(set) var task: Task<Void, Never>?
+    private let read: @MainActor () async -> Void
+
+    init(read: @escaping @MainActor () async -> Void) { self.read = read }
+    deinit { task?.cancel() }
+
+    private func reconcile() {
+        guard pageVisible && windowIsKey && appActive && !systemSleeping else {
+            task?.cancel()
+            task = nil
+            return
+        }
+        guard task == nil else { return }
+        task = Task { @MainActor [read] in
+            while !Task.isCancelled {
+                await read()
+                do { try await Task.sleep(for: .seconds(2), tolerance: .milliseconds(250)) }
+                catch { return }
+            }
+        }
     }
 }
 
@@ -15,6 +49,7 @@ final class TBOutputModel: ObservableObject {
     @Published private(set) var issue: String?
     private let worker = TBOutputWorker()
     private var revision: UInt64 = 0
+    lazy var polling = TBOutputRefresh { [weak self] in await self?.update(.refresh) }
 
     init(snapshot: TBAudioSnapshot? = nil) { self.snapshot = snapshot }
 
@@ -27,11 +62,11 @@ final class TBOutputModel: ObservableObject {
         defer { if change { busy = false } }
         do {
             let value = try await worker.run(command)
-            guard revision == token else { return }
+            guard revision == token, change || !Task.isCancelled else { return }
             if value != snapshot { snapshot = value }
             if change || issue == TBAudioError.unavailable.message { issue = nil }
         } catch {
-            guard revision == token else { return }
+            guard revision == token, change || !Task.isCancelled else { return }
             issue = (error as? TBAudioError ?? .unavailable).message
             if !change { snapshot = nil }
         }
@@ -130,23 +165,5 @@ struct TBOutputPanel: View {
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-@available(macOS 26.0, *)
-struct TBOutputSettingsView: View {
-    @StateObject private var model = TBOutputModel()
-    var body: some View {
-        TBOutputPanel(model: model)
-            .task {
-                // Refresh only this visible page. The DP worker can take time
-                // to train a new monitor. Never wait on it on the UI thread.
-                await model.update(.refresh)
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                    guard NSApp.isActive, NSApp.keyWindow?.isVisible == true else { continue }
-                    await model.update(.refresh)
-                }
-            }
     }
 }

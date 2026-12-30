@@ -815,6 +815,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.telemetry.penAssist.systemSleepChanged(sleeping)
+                    self?.telemetry.audioOutput.polling.systemSleeping = sleeping
                 }
             })
         }
@@ -904,6 +905,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = true
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
