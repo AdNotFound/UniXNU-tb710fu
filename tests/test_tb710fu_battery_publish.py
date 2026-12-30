@@ -26,13 +26,14 @@ struct Port {
     bool wasUp=true, ucsiEnabled=true, usbNotice=false;
     bool cdcStatusFresh=true, cdcInputOffline=true, cdcRechecked=false, hint=false;
     uint32_t cdcRechecks=0, ucsiPending=0;
+""" + source[source.index("    enum CdcAckStage"):source.index("    unsigned usbMv =")] + r"""
     QcomUcsi ucsi{};
     Ppm ppm{};
     struct { bool usb_source=false, usb_detached=true; } bm;
     Port *ucsiTimer=this;
     int link=1, pumps=0;
     void (*tb710fu_otg_ucsi_update)(int,int,int,uint32_t)=nullptr;
-    void setTimeoutMS(unsigned ms) { assert(ms==5000); }
+    void setTimeoutMS(unsigned ms) { assert(ms==5000 || ms==ucsi_poll_delay(&ucsi)); }
     void cancelTimeout() {}
     void reportPd() {}
     void reportUcsi() { updateCdcHint(); }
@@ -47,8 +48,8 @@ struct Port {
     }
 """ + source[source.index("    void updateCdcHint()"):source.index("    void reportUcsi()")] + \
             source[source.index("    void sendUcsi("):source.index("    static void ucsiAction(")] + r"""
-    void notify() {
-        const uint32_t a[]={QCOM_UCSI_OWNER,1,kUcsiOpNotify};
+    void notify(unsigned type=1) {
+        const uint32_t a[]={QCOM_UCSI_OWNER,type,kUcsiOpNotify};
         receiveUcsi(reinterpret_cast<const uint8_t *>(a),sizeof(a));
         assert(!hint);
     }
@@ -71,7 +72,80 @@ struct Port {
         notify(); reply();
         assert(!hint && !cdcStatusFresh && ucsi_idle_detached(&ucsi));
     }
+    void beginAck(unsigned bytes) {
+        start(bytes);
+        ucsi.status_reads=23;
+        recheckCdc(true,kCdcPollNeedProof);
+        reply(); reply();
+        assert(!hint && cdcStatusFresh && ucsi.status_reads==24);
+        assert(ucsiPending==kUcsiOpWrite && ppm.last==kUcsiAckCommand);
+    }
 };
+static void checkAckOrder(unsigned bytes) {
+    Port p; p.beginAck(bytes);
+    p.notify(2);
+    assert(!p.cdcStatusFresh && p.cdcAckWriteNotices==1);
+    p.reply(); assert(!p.hint && p.ucsiPending==kUcsiOpRead);
+    p.reply();
+    assert(p.hint && p.cdcStatusFresh && p.cdcAckRestores==1 && !p.pumps);
+    assert(p.ucsi.status_reads==24 && p.cdcRechecks==1 && p.ppm.log.size()==2);
+    p.notify(2); p.reply(); // A later, idle copy of that ACK grants no credit.
+    assert(!p.hint && !p.cdcStatusFresh && p.cdcReadyNotices==1 && p.cdcAckRestores==1);
+
+    Port late; late.beginAck(bytes);
+    late.reply(); late.notify(2); late.reply(); // A read already issued can be stale.
+    assert(!late.hint && !late.cdcStatusFresh && late.cdcAckReadNotices==1 && !late.cdcAckRestores);
+
+    Port plug; plug.beginAck(bytes); plug.notify(2);
+    plug.ppm.pending=2; plug.ppm.status=1u<<19;
+    plug.reply(); plug.reply();
+    assert(!plug.hint && !plug.cdcAckRestores && plug.ppm.last==kUcsiStatus);
+    plug.reply(); plug.reply(); plug.reply(); plug.reply();
+    assert(!plug.hint && plug.ucsi.connected && plug.pumps==1 && plug.ppm.last==kUcsiAckChange);
+
+    Port rejected; rejected.beginAck(bytes); rejected.notify(2); rejected.reply(true);
+    assert(!rejected.hint && !rejected.cdcAckRestores && rejected.ucsi.pdo_quarantined);
+    enum Fault { WrongType, Duplicate, UsbEvent, InputOnline, Unknown, Quarantined, Empty,
+                 Error, Command, Busy, OtherConnector, Payload, Width, Version, Connected,
+                 Unmatched, SecondNotice, ReadRefused, FaultCount };
+    for (unsigned fail=0; fail<FaultCount; ++fail) {
+        Port q; q.beginAck(bytes); q.notify(fail==WrongType ? 1u : 2u);
+        if (fail==Duplicate) q.notify(2);
+        q.reply();
+        switch (fail) {
+        case UsbEvent: q.usbNotice=true; break;
+        case InputOnline: q.cdcInputOffline=false; break;
+        case Unknown: q.ucsi.status_valid=false; break;
+        case Quarantined: q.ucsi.pdo_quarantined=true; break;
+        case Empty: q.ppm.cci=0; break;
+        case Error: q.ppm.cci|=kUcsiCciError; break;
+        case Command: q.ppm.cci|=kUcsiCciCommandComplete; break;
+        case Busy: q.ppm.cci|=kUcsiCciBusy; break;
+        case OtherConnector: q.ppm.cci|=4u; break;
+        case Payload: q.ppm.cci|=4u<<8; break;
+        case Width: q.ppm.buffer=bytes==48 ? QCOM_UCSI_V2_BUFFER : 48; break;
+        case Version: ++q.ucsi.version; break;
+        case Connected: q.ucsi.connected=1; break;
+        case Unmatched: {
+            const uint32_t stale[]={QCOM_UCSI_OWNER,1,kUcsiOpWrite,0};
+            q.receiveUcsi(reinterpret_cast<const uint8_t *>(stale),sizeof(stale));
+            assert(q.ucsiPending==kUcsiOpRead);
+            break;
+        }
+        case SecondNotice: q.notify(2); break;
+        case ReadRefused: {
+            uint8_t data[QCOM_UCSI_MAX_MESSAGE];
+            const uint32_t n=q.ppm.readAnswer(data);
+            ucsi_put32(data+n-4,1);
+            q.receiveUcsi(data,n);
+            assert(!q.hint && q.ucsi.pdo_quarantined && !q.cdcAckRestores);
+            continue;
+        }
+        }
+        q.reply();
+        assert(!q.hint && !q.cdcAckRestores);
+    }
+}
 int main() {
     for (unsigned mask = 0; mask < 64; ++mask) {
         Port gate;
@@ -116,6 +190,7 @@ int main() {
         plugged.recheckCdc(true,kCdcPollNeedProof);
         plugged.reply(); plugged.reply(); plugged.reply(); plugged.reply();
         assert(!plugged.hint && plugged.ucsi.connected && plugged.pumps==1);
+        checkAckOrder(bytes);
     }
 }
 """
