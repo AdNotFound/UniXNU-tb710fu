@@ -597,6 +597,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sessionInactiveObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
+    private var powerObservers: [NSObjectProtocol] = []
     private var lockKeyboard: OPDLockKeyboard?
     private var penRefresh: LenovoPenRefresh?
 
@@ -807,6 +808,16 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
         let wsnc = NSWorkspace.shared.notificationCenter
+        // Do not use setDesktopPaused for system power messages. A display
+        // or console edge owns the existing BLE session and battery policy.
+        for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
+                                 (NSWorkspace.didWakeNotification, false)] {
+            powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.telemetry.penAssist.systemSleepChanged(sleeping)
+                }
+            })
+        }
         sessionActiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
@@ -944,6 +955,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         penRefresh?.stop()
         DistributedNotificationCenter.default().removeObserver(self)
         let wsnc = NSWorkspace.shared.notificationCenter
+        for observer in powerObservers { wsnc.removeObserver(observer) }
+        powerObservers.removeAll()
         if let obs = sessionActiveObserver {
             wsnc.removeObserver(obs)
             sessionActiveObserver = nil

@@ -112,6 +112,28 @@ struct ControlWindowHost {
         io.trusted = true
         model.refresh()
         precondition(!io.running && io.starts == 3)
+
+        model.follow(pen: true, paused: false)
+        precondition(io.running && io.starts == 4)
+        io.stop() // Driver saw WillSleep first. Its completion scheduled retry.
+        model.systemSleepChanged(true)
+        model.systemSleepChanged(true)
+        io.changed?()
+        model.follow(pen: true, paused: false) // A late activation cannot undo sleep.
+        model.refresh()
+        precondition(!io.running && io.starts == 4)
+        model.follow(pen: true, paused: true)
+        model.systemSleepChanged(false) // System awake, display still dark.
+        precondition(!io.running && io.starts == 4)
+        model.follow(pen: true, paused: false)
+        model.systemSleepChanged(false)
+        precondition(io.running && io.starts == 5 && io.clicks && io.strict)
+        model.systemSleepChanged(true) // Power observer arrived before the driver.
+        precondition(!io.running)
+        model.follow(pen: false, paused: false)
+        model.systemSleepChanged(false)
+        precondition(!io.running && io.starts == 5)
+        print("PASS pen sleep: independent desktop and system pauses, late retry, wake and disabled pen")
         print("PASS OPD pen: signed-in switch, authorization, companion exclusion, pause, recovery and live options")
     }
 
