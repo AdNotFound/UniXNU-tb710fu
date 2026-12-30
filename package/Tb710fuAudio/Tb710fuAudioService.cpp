@@ -308,6 +308,12 @@ int Tb710fuAudioDevice::setMute(uint32_t mute)
 int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
 {
     IOLockLock(stateLock);
+    // The user client only records a successful Start. A rejected Start
+    // may never be followed by a matching Stop, even on client close.
+    if (on && (graph.step != Tb710fuGraphRunning || !linkReady())) {
+        IOLockUnlock(stateLock);
+        return -1;
+    }
     if (on && (mask & 1u) && !(streamMask & 1u)) {
         ampEnableAttempts = 0;
         ampEnableAfterUs = 0;
@@ -321,11 +327,14 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
         // A failed initialisation may be retried once on the next new recording.
         if (on && !micHwOk) micHwInitDone = 0;
     }
-    streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
     if (on && tick) tick->setTimeoutMS(kTickMs);
-    const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
+    // The GLINK epoch can change while the timer is being armed. Keep
+    // existing streams and always release a Stop, including on link loss.
+    const bool ready = graph.step == Tb710fuGraphRunning && linkReady();
+    if (!on) streamMask &= ~mask;
+    else if (ready) streamMask |= mask;
     IOLockUnlock(stateLock);
-    return running;
+    return ready ? 0 : -1;
 }
 
 int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
