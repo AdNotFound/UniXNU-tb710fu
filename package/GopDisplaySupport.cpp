@@ -1516,10 +1516,15 @@ extern "C" bool native_legacy_publish_brightness(IOService *display)
     OSDictionary *parameters = OSDictionary::withCapacity(2);
     if (!parameters) return false;
     const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
+    const unsigned floor_nits = TB710FU_BACKLIGHT_MIN_NITS * 1000u;
+    const unsigned floor_level = tb710fu_backlight_level_for_nits(
+        static_cast<int32_t>(TB710FU_BACKLIGHT_MIN_NITS << 16), TB710FU_BACKLIGHT_MAX_NITS);
     const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
-    const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
-    const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
-                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+    unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
+    if (initial < floor_nits) initial = floor_nits;
+    const unsigned init_level = level < floor_level ? floor_level : level;
+    const bool ok = add_brightness_range(parameters, "brightness", floor_level, TB710FU_SY7758_MAX_LEVEL, init_level) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", floor_nits, ceiling, initial) &&
                     display->setProperty("IODisplayParameters", parameters) &&
                     display->setProperty("external", false) &&
                     display->setProperty("backlight-control", true);

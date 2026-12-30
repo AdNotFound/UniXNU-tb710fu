@@ -21,6 +21,11 @@ uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds);
 int32_t armcpu_sleep_set_osi(uint32_t mode);
 uint32_t armcpu_sleep_force_wake_spi(int set, uint32_t intid);
 uint32_t armcpu_gic_spi_status(uint32_t intid);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+int tb710fu_battery_usb_probe(uint32_t op, uint32_t prop, uint32_t val) __attribute__((weak_import));
+size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8];
 }
 
@@ -142,15 +147,27 @@ PmicSrc gPmicClock = {0x061u, 0x00u, -1, 7u, nullptr, nullptr, nullptr, nullptr,
 PmicSrc gPmicAlarm = {0x062u, 0x02u, -1, 7u, nullptr, nullptr, nullptr, nullptr, 1};
 IOMemoryMap *gIntrMap = nullptr;
 volatile uint8_t *gIntrVa = nullptr;
+IOMemoryMap *gChnAllMap = nullptr;
+volatile uint8_t *gChnAll = nullptr;
 IOMemoryMap *gPdcMap = nullptr;
 volatile uint8_t *gPdcVa = nullptr;
 uint32_t gPdcVer = 0u;
 uint32_t gSpmiApids = 0u;
 bool gPmicInited = false;
-bool gPmicArmed = false;
+volatile bool gPmicArmed = false;
+IOReturn gPmicAttachRc = kIOReturnNotReady;
+uint32_t gPmicSpiRb = 0u;
+uint64_t gPmicSpiRouter = 0u;
+volatile uint32_t gPmicIrqs = 0u;
+volatile uint32_t gPmicKeyHits = 0u;
+volatile uint32_t gPmicAlarmHits = 0u;
 volatile uint32_t gPmicForeign = 0u;
+volatile uint32_t gPmicForeignLast = 0u;
+volatile uint32_t gPmicIdleRun = 0u;
+volatile uint32_t gPmicStorm = 0u;
 volatile uint32_t gPmicWakeReason = 0u; // 1=power key, 2=rtc alarm
 volatile int32_t gAlarmRc = 1;
+volatile int32_t gAlarmTestRc = 1;
 
 SocMode gBefore[3] = {};
 SocMode gAfter[3] = {};
@@ -280,6 +297,61 @@ int spmiAlarmSet(uint32_t seconds) {
     return spmiWrite8(gPmicAlarm.chn, 0x46u, 0x80u);
 }
 
+void dropForeign() {
+    if (!gIntrVa || !gChnAll || gSpmiApids == 0u) return;
+    const uint32_t words = (gSpmiApids + 31u) / 32u;
+    for (uint32_t w = 0u; w < words; ++w) {
+        uint32_t pend = rd32(gIntrVa, 4u * w);
+        while (pend) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(pend));
+            pend &= pend - 1u;
+            const uint32_t apid = w * 32u + bit;
+            if (apid >= gSpmiApids) break;
+            if (static_cast<int32_t>(apid) == gPmicKey.apid ||
+                static_cast<int32_t>(apid) == gPmicAlarm.apid) continue;
+            wr32(gChnAll, kSpmiChnStride * apid + kSpmiIrqClear, 0xffu);
+            gPmicForeign = gPmicForeign + 1u;
+            gPmicForeignLast = apid;
+        }
+    }
+}
+
+void onPmicIrq(void *) {
+    gPmicIrqs = gPmicIrqs + 1u;
+    uint32_t k = 0u, a = 0u;
+    if (gPmicKey.rc == 0 && gPmicKey.chn) {
+        k = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        if (k) {
+            wr32(gPmicKey.chn, kSpmiIrqClear, k);
+            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(k));
+            if (k & gPmicKey.bit) gPmicKeyHits = gPmicKeyHits + 1u;
+        }
+    }
+    if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
+        a = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
+        if (a) {
+            wr32(gPmicAlarm.chn, kSpmiIrqClear, a);
+            (void)spmiWrite8(gPmicAlarm.chn, 0x14u, static_cast<uint8_t>(a));
+            if (a & gPmicAlarm.bit) {
+                spmiAlarmOff();
+                gPmicAlarmHits = gPmicAlarmHits + 1u;
+            }
+        }
+    }
+    if (k == 0u && a == 0u) dropForeign();
+    if (k != 0u || a != 0u) {
+        gPmicIdleRun = 0u;
+    } else {
+        const uint32_t run = gPmicIdleRun + 1u;
+        gPmicIdleRun = run;
+        if (run >= 1000u) {
+            (void)armcpu_spi_mask(kWakeSpiPmic, true);
+            gPmicStorm = 1u;
+            gPmicArmed = false;
+        }
+    }
+}
+
 bool ensurePmicIrqInited() {
     if (gPmicInited) return gPmicArmed;
     gPmicInited = true;
@@ -317,6 +389,9 @@ bool ensurePmicIrqInited() {
                                       kSpmiObsStride, true, &gPmicClock.obsMap);
     }
     gIntrVa = mapPageSlice(kSpmiIntr, 0x1000u, false, &gIntrMap);
+    if (gSpmiApids > 0u) {
+        gChnAll = mapPageSlice(kSpmiChn, static_cast<uint64_t>(kSpmiChnStride) * gSpmiApids, true, &gChnAllMap);
+    }
     gPdcVa = mapPageSlice(kPdcBase, 0x2000u, true, &gPdcMap);
     if (!gIntrVa || !gPdcVa) return false;
 
@@ -330,7 +405,9 @@ bool ensurePmicIrqInited() {
         wr32(gPdcVa, kPdcCfg1, kPdcLevelHigh);
         wr32(gPdcVa, kPdcBank0, rd32(gPdcVa, kPdcBank0) | (1u << 1));
     }
-    gPmicArmed = (gPmicKey.rc == 0);
+    dropForeign();
+    gPmicAttachRc = armcpu_spi_attach(kWakeSpiPmic, false, onPmicIrq, nullptr, &gPmicSpiRb, &gPmicSpiRouter);
+    gPmicArmed = (gPmicAttachRc == kIOReturnSuccess && gPmicKey.rc == 0);
     return gPmicArmed;
 }
 
@@ -514,6 +591,59 @@ int sleepRpmhSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return 0;
 }
 
+int pmicAlarmTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gAlarmTestRc, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3600) return EINVAL;
+    if (!ensurePmicIrqInited()) return ENODEV;
+    const int rc = spmiAlarmSet(static_cast<uint32_t>(val));
+    __atomic_store_n(&gAlarmTestRc, rc, __ATOMIC_RELEASE);
+    return rc == 0 ? 0 : EIO;
+}
+
+int sleepPsciRawSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    uint32_t val = armcpu_sleep_deep[0];
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0u) {
+        if (!ensurePmicIrqInited()) return ENODEV;
+        (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
+        __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
+    }
+    const int rc = armcpu_sleep_psci_control(1, val);
+    return rc < 0 ? EIO : 0;
+}
+
+int usbProbeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char buf[160];
+    if (!req->newptr) {
+        if (tb710fu_battery_usb_probe_status) {
+            const size_t n = tb710fu_battery_usb_probe_status(buf, sizeof(buf));
+            return SYSCTL_OUT(req, buf, n + 1u);
+        }
+        snprintf(buf, sizeof(buf), "no-battery");
+        return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    }
+    if (!tb710fu_battery_usb_probe) return ENODEV;
+    if (req->newlen == 0u || req->newlen >= sizeof(buf)) return EINVAL;
+    const int err = SYSCTL_IN(req, buf, req->newlen);
+    if (err) return err;
+    buf[req->newlen] = '\0';
+    char *p = buf, *end = nullptr;
+    const unsigned long op = strtoul(p, &end, 0);
+    if (end == p) return EINVAL;
+    p = end;
+    const unsigned long prop = strtoul(p, &end, 0);
+    if (end == p) return EINVAL;
+    p = end;
+    const unsigned long val = strtoul(p, &end, 0);
+    const int rc = tb710fu_battery_usb_probe(static_cast<uint32_t>(op),
+                                             static_cast<uint32_t>(prop),
+                                             static_cast<uint32_t>(val));
+    return rc == 0 ? 0 : EIO;
+}
+
 int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newptr) return EPERM;
     SocMode now[3] = {};
@@ -522,11 +652,11 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     const bool pmicRdy = ensurePmicIrqInited();
     const uint32_t st513 = armcpu_gic_spi_status(kWakeSpiPmic);
     const uint32_t st240 = armcpu_gic_spi_status(kWakeSpiTlmm);
-    char buf[640];
+    char buf[768];
     const int len = snprintf(
         buf, sizeof(buf),
         "depth=%d psci=%#x wake_s=%u wirq=%d rpmh=%d(rdy=%u bus=%u rail=%u rc=%d osi=%d) "
-        "pmic=(rdy=%u apids=%u key=%d/%d alm=%d/%u/%d w=%u f=%u pdc=%#x) "
+        "pmic=(rdy=%u att=%d rb=%#x irqs=%u k=%u a=%u f=%u/%u st=%u key=%d/%d alm=%d/%u/%d w=%u pdc=%#x) "
         "spi513=%u spi240=%u deep=(att=%u pd=%u inl=%u err=%u rc=%#x tickref=%u src=%u) "
         "aosd=%u(%llums) cxsd=%u(%llums) ddr=%u(%llums) "
         "delta=(aosd+%u cxsd+%u ddr+%u)",
@@ -538,10 +668,10 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         ready ? 1u : 0u, gCmdDbFoundBus, gCmdDbFoundRail,
         __atomic_load_n(&gLastVotesRc, __ATOMIC_RELAXED),
         __atomic_load_n(&gLastOsiRc, __ATOMIC_RELAXED),
-        pmicRdy ? 1u : 0u, gSpmiApids, gPmicKey.apid, gPmicKey.rc,
-        gPmicAlarm.apid, gPmicAlarm.owner, gPmicAlarm.rc,
-        __atomic_load_n(&gPmicWakeReason, __ATOMIC_RELAXED),
-        __atomic_load_n(&gPmicForeign, __ATOMIC_RELAXED), gPdcVer,
+        pmicRdy ? 1u : 0u, static_cast<int>(gPmicAttachRc), gPmicSpiRb,
+        gPmicIrqs, gPmicKeyHits, gPmicAlarmHits, gPmicForeign, gPmicForeignLast, gPmicStorm,
+        gPmicKey.apid, gPmicKey.rc, gPmicAlarm.apid, gPmicAlarm.owner, gPmicAlarm.rc,
+        __atomic_load_n(&gPmicWakeReason, __ATOMIC_RELAXED), gPdcVer,
         st513, st240,
         armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3],
         armcpu_sleep_deep[4], armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7],
@@ -593,6 +723,18 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_wake_irq,
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_rpmh,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, sleepRpmhSysctl, "I", "RPMh sleep TCS tier: 0=off 1=bus 2=bus+rails");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pmic_alarm_test,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, pmicAlarmTestSysctl, "I", "Arm PMK8550 RTC alarm for N seconds while awake (0=off)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_psci_raw,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepPsciRawSysctl, "IU", "Raw PSCI CPU_SUSPEND power_state override");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_usb_probe,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, usbProbeSysctl, "A", "Send/read PMIC-GLINK battmgr property (op prop val)");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -675,7 +817,7 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
             return 2;
         }
     }
-    gPmicForeign = gPmicForeign + 1u;
+    dropForeign();
     return 0;
 }
 
