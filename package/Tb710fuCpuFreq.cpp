@@ -779,19 +779,44 @@ inline bool filterTurboForDomain(unsigned d) {
     return kDomainHwSlots[d] > 1u && !(gTurboOppEnabled && (d == 1u || d == 3u));
 }
 
+unsigned levelForKHz(unsigned d, uint32_t targetKHz) {
+    const Levels &l = gLevels[d];
+    if (!l.count) return 0u;
+    unsigned idx = 0u;
+    while (idx + 1u < l.count && l.khz[idx] < targetKHz) ++idx;
+    return idx;
+}
+
 void setPerfLevelsForMode(unsigned d, int mode) {
     if (!gLevels[d].count) return;
-    static constexpr uint8_t kPct[3][4] = {
-        {50u, 42u, 35u, 18u}, // Balanced
-        {35u, 30u, 25u, 12u}, // Saver
-        {85u, 75u, 75u, 35u}, // Performance
-    };
     const unsigned mi = TbPower::valid(mode) ? static_cast<unsigned>(mode) : 0u;
-    const unsigned top = gLevels[d].count - 1u;
-    __atomic_store_n(&gPerfWiLevel[d], top * kPct[mi][0] / 100u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPerfUiLevel[d], top * kPct[mi][1] / 100u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPerfInLevel[d], top * kPct[mi][2] / 100u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPerfIdleKnee[d], top * kPct[mi][3] / 100u, __ATOMIC_RELAXED);
+    if (mi == TbPower::Performance) {
+        const unsigned top = gLevels[d].count - 1u;
+        __atomic_store_n(&gPerfWiLevel[d], top * 85u / 100u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPerfUiLevel[d], top * 75u / 100u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPerfInLevel[d], top * 75u / 100u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPerfIdleKnee[d], top * 35u / 100u, __ATOMIC_RELAXED);
+        return;
+    }
+    // Target kHz per domain [mode: Balanced=0, Saver=1][domain 0..3][WI, UI, IN, Knee].
+    static constexpr uint32_t kTargetKHz[2][kDomains][4] = {
+        { // Balanced: low-voltage efficiency knees on SM8650 EPSS
+            {1248000u, 1075200u,  902400u, 691200u}, // d0 A520
+            {1497600u, 1286400u, 1075200u, 806400u}, // d1 A720-low
+            {1708800u, 1497600u, 1171200u, 806400u}, // d2 Cortex-X4
+            {1497600u, 1286400u, 1075200u, 806400u}, // d3 A720-high
+        },
+        { // Saver: minimum voltage tiers for web/video/reading
+            {1075200u,  902400u,  787200u, 595200u},
+            {1171200u,  998400u,  806400u, 614400u},
+            {1286400u, 1075200u,  883200u, 691200u},
+            {1171200u,  998400u,  806400u, 614400u},
+        },
+    };
+    __atomic_store_n(&gPerfWiLevel[d], levelForKHz(d, kTargetKHz[mi][d][0]), __ATOMIC_RELAXED);
+    __atomic_store_n(&gPerfUiLevel[d], levelForKHz(d, kTargetKHz[mi][d][1]), __ATOMIC_RELAXED);
+    __atomic_store_n(&gPerfInLevel[d], levelForKHz(d, kTargetKHz[mi][d][2]), __ATOMIC_RELAXED);
+    __atomic_store_n(&gPerfIdleKnee[d], levelForKHz(d, kTargetKHz[mi][d][3]), __ATOMIC_RELAXED);
 }
 
 void setDomainLevel(unsigned d, unsigned at) {

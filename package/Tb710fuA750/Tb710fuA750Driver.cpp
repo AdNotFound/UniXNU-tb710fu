@@ -1963,7 +1963,9 @@ void dcvsWorker(void *, wait_result_t)
         const unsigned effPct = (highTicks >= 2u) ? pct : ewmaPct;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
-        const bool activeRender = (pct >= 5u) || (ewmaPct >= 5u) || (fenceAgeNs <= 150000000ull);
+        // Only genuine heavy 3D rendering suppresses secondary-core PSCI C4;
+        // desktop, web, and video compositing stay below 30% GPU utilization.
+        const bool activeRender = (pct >= 35u) || (ewmaPct >= 30u);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
         // The vote which applied during the measured interval, before the next decision.
         gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok);

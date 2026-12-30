@@ -142,6 +142,19 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_drain,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sleep_drain_sysctl, "A", "TB710FU last system sleep duration and battery telemetry");
 
+static int screen_off_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_backlight_is_off() ? 1 : 0;
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_screen_off,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, screen_off_sysctl, "I", "TB710FU panel screen-off state (0=on, 1=off)");
+
 static int pen_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

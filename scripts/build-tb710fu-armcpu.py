@@ -137,10 +137,12 @@ def transform_armcpu(text):
          '    }\n'
          '    if (count >= 2) { --count; }\n'
          '  }'),
-        # Allow idle SM8650 APC1 peer cores (d1 A720-low, Aff1 5/6) to enter PSCI CPU_SUSPEND
-        # under bright-screen adaptive mode (mode 2) even during active GPU rendering, subject
-        # to the existing short_streak backoff (<3), timer migration, and debugger-rendezvous
-        # guards. Non-APC1 cores (cpu1/2/5) keep GPU-render PSCI suppression untouched.
+        # Allow idle secondary cores (cpu1..cpu5) to enter PSCI CPU_SUSPEND (C4) under
+        # bright-screen adaptive mode (mode 2) whenever GPU is not under heavy 3D load,
+        # bypassing the 8 ms bright-streak gate (unreachable on a 144 Hz / 6.94 ms panel)
+        # while retaining short_streak backoff (<3), timer migration, and debugger-rendezvous
+        # guards. SM8650 APC1 peer cores (Aff1 5/6, cpu3/4) also bypass activeGpu so X4
+        # keeps 3302.4 MHz single-core boost during gaming.
         ('  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
          '  const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
@@ -153,8 +155,9 @@ def transform_armcpu(text):
          '  const bool apc1Peer = (aff1 == 5U || aff1 == 6U);\n'
          '  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
-         '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && apc1Peer);\n'
-         '  const bool activeGpu = !apc1Peer && (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
+         '  const bool rawGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
+         '  const bool activeGpu = !apc1Peer && rawGpu;\n'
+         '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && (apc1Peer || !rawGpu));\n'
          '  const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);\n'
          '  const bool debugSync = debuggerRendezvous ();\n'
          '\n'
