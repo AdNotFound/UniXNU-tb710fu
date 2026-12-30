@@ -40,6 +40,36 @@ private final class PenSessionFixture: TBPenDriver {
 
 @main
 struct ControlWindowHost {
+    @MainActor private static func checkSecureWatch() {
+        let watch = OPDSecureInputWatch()
+        var calls = 0
+        @MainActor func apply(_ locked: Bool, deferred: Bool = false, started: Bool = true) {
+            watch.reconcile(started: started, locked: locked, deferredUnlock: deferred) { calls += 1 }
+        }
+        apply(false)
+        let first = watch.timer!
+        first.fire()
+        apply(false)
+        precondition(watch.timer === first && calls == 1)
+        apply(true)
+        apply(true)
+        precondition(!first.isValid && watch.timer == nil)
+        apply(true, deferred: true)
+        let retry = watch.timer!
+        retry.fire()
+        precondition(calls == 2)
+        apply(true) // A late lock supersedes the early unlock.
+        precondition(!retry.isValid && watch.timer == nil)
+        apply(true, deferred: true)
+        let confirmed = watch.timer!
+        apply(false)
+        precondition(watch.timer === confirmed && confirmed.isValid)
+        apply(false, started: false)
+        apply(true, deferred: true, started: false)
+        precondition(!confirmed.isValid && watch.timer == nil)
+        print("PASS secure watch: lock, deferred unlock, duplicate edges and stop")
+    }
+
     @MainActor private static func checkPen() {
         let io = PenSessionFixture()
         let model = TBPenAssistModel(driver: io, defaults: nil)
@@ -88,6 +118,7 @@ struct ControlWindowHost {
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        checkSecureWatch()
         checkPen()
         let store = TouchControlStore()
         let keyboard = OPDKeyboardController(bridge: store.bridge)

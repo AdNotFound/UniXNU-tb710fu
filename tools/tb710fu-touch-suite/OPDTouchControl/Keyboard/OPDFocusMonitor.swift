@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Layer 1 iPadOS-style Auto-Popup / Auto-Dismiss Focus Monitor powered by
-// event-driven AXObserver + NSWorkspace + early mouseDown/mouseUp monitors (ZERO polling!).
-//
-// Graceful Layer 0 degradation: if AXIsProcessTrusted() == false, stays completely
-// idle (0% CPU, 0 permission popups) while Layer 0 manual keyboard stays 100% functional.
+// Event-driven focus tracking, with a desktop secure-input fallback for
+// password sheets that suppress event monitors. Never request AX access here.
 
 import AppKit
 @preconcurrency import ApplicationServices
@@ -35,6 +32,34 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
     let focusedFrameTopLeft: CGRect
     let inputContextKind: OPDInputContextKind
     let element: AXUIElement?
+}
+
+// A confirmed lock has no desktop transition to observe. An unlock delivered
+// before this session owns the console still needs the existing retry.
+@MainActor
+final class OPDSecureInputWatch {
+    private(set) var timer: Timer?
+
+    func reconcile(started: Bool, locked: Bool, deferredUnlock: Bool,
+                   check: @escaping @MainActor () -> Void) {
+        guard started, !locked || deferredUnlock else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        let next = Timer(timeInterval: 0.5, repeats: true) { [weak self] source in
+            // Installed on the main run loop only. Don't leave a queued task
+            // that could evaluate an old session after a lock/unlock pair.
+            MainActor.assumeIsolated {
+                guard let self, self.timer === source else { source.invalidate(); return }
+                check()
+            }
+        }
+        next.tolerance = 0.25
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+    }
 }
 
 @available(macOS 26.0, *)
@@ -75,7 +100,7 @@ final class OPDFocusMonitor {
     private var doubleTapUpWork: DispatchWorkItem?
     private var doubleTapBurstWorks: [DispatchWorkItem] = []
     private var secureCheckWorks: [DispatchWorkItem] = []
-    private var secureWatchTimer: Timer?
+    private let secureWatch = OPDSecureInputWatch()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
@@ -367,7 +392,7 @@ final class OPDFocusMonitor {
         }
 
         wasSecureInputActive = IsSecureEventInputEnabled()
-        startSecureInputWatcher()
+        reconcileSecureInputWatcher()
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
@@ -379,7 +404,7 @@ final class OPDFocusMonitor {
         isStarted = false
         evalGeneration &+= 1
         doubleTapGeneration &+= 1
-        stopSecureInputWatcher()
+        reconcileSecureInputWatcher()
         cancelPendingDebounces()
         detachObserver()
         let wsnc = NSWorkspace.shared.notificationCenter
@@ -430,25 +455,11 @@ final class OPDFocusMonitor {
         secureCheckWorks.removeAll()
     }
 
-    /// Coalesced ultra-low-cost (0.5s, tolerance 0.25s, ~15us, ZERO AX IPC) watcher for
-    /// IsSecureEventInputEnabled() transitions. Required because EnableSecureEventInput() blocks
-    /// global NSEvent monitors and SecurityAgent XPC password sheets can appear without firing
-    /// NSWorkspace.didActivateApplicationNotification.
-    private func startSecureInputWatcher() {
-        stopSecureInputWatcher()
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.checkSecureInputTransition(trigger: "secure_watch")
-            }
+    private func reconcileSecureInputWatcher() {
+        secureWatch.reconcile(started: isStarted, locked: notifiedScreenLocked,
+                              deferredUnlock: unlockWhileInactive) { [weak self] in
+            self?.checkSecureInputTransition(trigger: "secure_watch")
         }
-        t.tolerance = 0.25
-        RunLoop.main.add(t, forMode: .common)
-        secureWatchTimer = t
-    }
-
-    private func stopSecureInputWatcher() {
-        secureWatchTimer?.invalidate()
-        secureWatchTimer = nil
     }
 
     // A lock-screen tap must never become a desktop show request after unlock.
@@ -479,6 +490,7 @@ final class OPDFocusMonitor {
         wasScreenLocked = locked
         wasSecureInputActive = IsSecureEventInputEnabled()
         invalidateSessionRequests()
+        reconcileSecureInputWatcher()
         // Includes an early unlock subsequently confirmed on this console.
         if !locked { keyboard?.desktopAudioRestored() }
     }
@@ -486,6 +498,7 @@ final class OPDFocusMonitor {
     func deferKeyboardUnlock() {
         // Direct fast user switching may not send screenIsLocked at all.
         unlockWhileInactive = notifiedScreenLocked
+        reconcileSecureInputWatcher()
     }
 
     func desktopSessionResigned() {
@@ -530,9 +543,10 @@ final class OPDFocusMonitor {
     /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
+        guard isStarted else { return }
         if unlockWhileInactive { reconcileConsoleUnlock() }
-        let nowSecure = IsSecureEventInputEnabled()
         guard !notifiedScreenLocked else { return }
+        let nowSecure = IsSecureEventInputEnabled()
         // An unreadable or switched-out session blocks desktop UI. It is
         // never a positive signal to initiate another user switch.
         var locked = false
