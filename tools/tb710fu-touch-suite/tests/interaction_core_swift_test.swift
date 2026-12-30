@@ -87,9 +87,24 @@ struct InteractionCoreSwiftTest {
             return cycle.systemWake(now: 11)!
         }
         let reversed = resume()
+        func request(_ ticket: UInt64, _ lit: Bool?, owner: Bool = true, locked: Bool = false,
+                     grace: Bool? = true, switching: Bool = false) -> Bool {
+            cycle.takeNativeRequest(ticket, now: 12, panelLit: lit, owner: owner,
+                                    locked: locked, immediate: grace, switching: switching)
+        }
+        check(!request(reversed, false) && !request(reversed, nil), "no native request in dark wake")
+        check(!request(reversed, true, locked: true) && !request(reversed, true, owner: false),
+              "do not ask twice or lock another console")
+        check(!request(reversed, true, grace: false) && !request(reversed, true, grace: nil)
+              && !request(reversed, true, switching: true), "policy must still apply at wake")
+        check(request(reversed, true) && !request(reversed, true), "one early native lock per wake")
+        check(checkWake(reversed, visible: false) == .wait, "never switch under a curtain")
         check(checkWake(reversed, nil) == .wait, "older kernel waits for display notification")
         cycle.displayChanged(lit: true)
         check(checkWake(reversed, nil, locked: true) == .locked, "already locked")
+        check(!request(reversed, true), "expired tickets cannot lock")
+        let pending = resume()
+        check(request(pending, true) && checkWake(pending) == .finish, "no double native lock")
         check(checkWake(resume(), grace: false) == .finish, "respect delayed setting")
         check(checkWake(resume(), grace: nil) == .finish, "unknown policy")
         check(checkWake(resume(), owner: false) == .finish, "other console")

@@ -232,6 +232,22 @@ final class OPDUnlockDaemonClient {
         cacheLock.unlock()
         guard active else { return }
         let lit = OPDNativeSleepPolicy.panelLit()
+        // Start the native lock before waiting for the WindowServer curtain
+        // or enumerating windows. The OPD handoff stays behind both gates.
+        if lit != false {
+            let ownSession = OPDNativeSleepPolicy.personalConsole()
+            let alreadyLocked = ownSession && OPDNativeSleepPolicy.locked()
+            let zeroGrace = ownSession && !alreadyLocked ? OPDNativeSleepPolicy.immediate() : nil
+            cacheLock.lock()
+            let start = sleepCycle.takeNativeRequest(ticket, now: ProcessInfo.processInfo.systemUptime,
+                panelLit: lit, owner: ownSession, locked: alreadyLocked, immediate: zeroGrace,
+                switching: switchedForCurrentLock)
+            cacheLock.unlock()
+            if start {
+                NSLog("OPD sleep resume native lock")
+                requestNativeLock()
+            }
+        }
         let visible = lit != false && !tabletDisplayIsAsleep() && !hasActiveSleepCurtainWindow()
         let owner = visible && OPDNativeSleepPolicy.personalConsole()
         let locked = owner && OPDNativeSleepPolicy.locked()
@@ -251,8 +267,9 @@ final class OPDUnlockDaemonClient {
         case .wait:
             // Do not poll throughout dark wake. A subsequent screensDidWake
             // can restart this bounded check, in either notification order.
-            if attempt < 12 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + (attempt < 2 ? 0.1 : 0.15)) {
+            if attempt < 15 {
+                let pause = [0.016, 0.032, 0.064, 0.096]
+                DispatchQueue.main.asyncAfter(deadline: .now() + (attempt < pause.count ? pause[attempt] : 0.15)) {
                     reconcileSystemWake(ticket, attempt: attempt + 1)
                 }
             }

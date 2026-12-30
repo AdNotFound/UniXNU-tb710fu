@@ -907,6 +907,7 @@ struct OPDSleepLockCycle {
     private var announced: TimeInterval?
     private var eligible = false
     private var displayWake = false
+    private var nativeRequested = false
     private(set) var resumed = false
     private(set) var generation: UInt64 = 0
     enum Decision: Equatable { case ignore, wait, locked, lock, finish }
@@ -926,6 +927,7 @@ struct OPDSleepLockCycle {
         guard !holdsSwitch(now: now) || resumed else { return false }
         generation &+= 1
         self.eligible = eligible
+        nativeRequested = false
         resumed = false
         displayWake = false
         announced = now
@@ -940,6 +942,18 @@ struct OPDSleepLockCycle {
 
     mutating func displayChanged(lit: Bool) { displayWake = lit }
 
+    // Lock the existing session as soon as a real resume is in progress.
+    // A native lock can be requested under the system curtain. Switching
+    // consoles there can strand it. A dark wake alone must not light the LCD.
+    mutating func takeNativeRequest(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?,
+                                    owner: Bool, locked: Bool, immediate: Bool?, switching: Bool) -> Bool {
+        guard ticket == generation, resumed, holdsSwitch(now: now), !nativeRequested,
+              eligible, (panelLit ?? displayWake), owner, !locked, immediate == true,
+              !switching else { return false }
+        nativeRequested = true
+        return true
+    }
+
     mutating func decide(_ ticket: UInt64, now: TimeInterval, panelLit: Bool?, visible: Bool,
                          owner: Bool, locked: Bool, immediate: Bool?, switching: Bool,
                          settled: Bool) -> Decision {
@@ -953,7 +967,7 @@ struct OPDSleepLockCycle {
         defer { end() }
         guard owner, !switching else { return .finish }
         if locked { return .locked }
-        return eligible && immediate == true ? .lock : .finish
+        return eligible && !nativeRequested && immediate == true ? .lock : .finish
     }
 
     mutating func end() {
