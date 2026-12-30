@@ -293,6 +293,9 @@ final class OPDMultiTouchKeyView: NSView {
         didSet { stateMachine.config.enableAutoCapitalize = enableAutoCapitalize }
     }
     var keySoundEnabled: Bool = true { didSet { soundEngine.enabled = keySoundEnabled } }
+    func beforeOpeningKeyAudio(_ action: @escaping @Sendable () -> Void) {
+        soundEngine.beforeOpening = action
+    }
     var currentLayer: OPDKeyboardLayer = .letters {
         didSet {
             if oldValue != currentLayer {

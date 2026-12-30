@@ -91,6 +91,13 @@ cat "$kbd/OPDQuickTypeEngine.swift" "$root/tests/key_audio_idle.swift" > "$tests
 "${swift[@]}" -framework AppKit -framework AVFoundation "$tests/key-audio.swift" -o "$tests/key-audio"
 "$tests/key-audio"
 
+"${swift[@]}" -warnings-as-errors -framework ServiceManagement -framework Combine \
+    "$ui/OPDAudioIdleService.swift" "$root/tests/audio_idle_service.swift" -o "$tests/audio-idle-service"
+"$tests/audio-idle-service"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$repo/tests/tb710fu_audio_session.cpp" -o "$tests/idle-session"
+"$tests/idle-session"
+bash "$repo/tools/tb710fu-audio-idle/build.sh" "$tests/idle" --test
+
 "${swift[@]}" -warnings-as-errors -framework CoreAudio "$ui/TB710FUAudio.swift" \
     "$root/tests/audio_settings.swift" -o "$tests/audio-settings"
 "$tests/audio-settings"
@@ -116,6 +123,7 @@ verify_bundle() {
 bash "$ui/build_and_install.sh" "$out/OPDTouchControl"
 app="$out/OPDTouchControl/OPDTouchControl.app"
 verify_bundle "$app/Contents/PlugIns/OPDTouchControlWidget.appex"
+codesign --verify --strict "$app/Contents/MacOS/tb710fu-audiomxd-guard"
 verify_bundle "$app"
 (cd "$tests" && bash "$root/tests/control_install_test.sh" "$app")
 plutil -extract NSBluetoothAlwaysUsageDescription raw "$app/Contents/Info.plist" >/dev/null
@@ -154,6 +162,7 @@ if [ "$render" -eq 1 ]; then
     cmp "$ui/Resources/TabPenPro.png" "$pen_png"
     "$tests/pen-hud" "$tests/render" "$pen_png"
     "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI -framework CoreAudio \
+        -framework ServiceManagement "$ui/OPDAudioIdleService.swift" \
         "$ui/TB710FUAudio.swift" "$ui/TB710FUAudioView.swift" "$root/tests/audio_view.swift" -o "$tests/audio-view"
     "$tests/audio-view" "$tests/render"
     "${swift[@]}" -D OPD_KEYBOARD_RENDER_TEST \

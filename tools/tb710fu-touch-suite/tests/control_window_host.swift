@@ -73,15 +73,15 @@ struct ControlWindowHost {
     @MainActor private static func checkAudio(_ telemetry: OPDTelemetryStore,
                                               _ controller: OPDMainWindowController,
                                               _ window: NSWindow) {
-        var reads = 0
-        let polling = TBOutputRefresh { reads += 1 }
+        var reads = 0, entries = 0
+        let polling = TBOutputRefresh(onForeground: { entries += 1 }) { reads += 1 }
         telemetry.audioOutput.polling = polling // Count requests without calling CoreAudio.
         @MainActor func checkRead(_ expected: Int) {
             let end = Date().addingTimeInterval(0.8)
             while reads < expected && Date() < end {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.005))
             }
-            precondition(reads == expected, "missing or duplicate foreground refresh")
+            precondition(reads == expected && entries == expected, "missing or duplicate foreground refresh")
         }
         let key = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
         controller.windowDidBecomeKey(key)

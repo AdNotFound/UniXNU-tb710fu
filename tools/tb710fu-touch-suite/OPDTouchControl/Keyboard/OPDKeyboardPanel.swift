@@ -1244,6 +1244,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let floating = (presentationMode == .floating)
         keyView.bridge = bridge
         keyView.delegate = self
+        keyView.beforeOpeningKeyAudio { OPDAudioIdleService.requestRelease() }
         keyView.isCompactFloating = floating
         keyView.isSplitLayout = (presentationMode == .split)
         keyView.landscapeStyle = landscapeLayoutStyle

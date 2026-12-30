@@ -813,6 +813,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
                                  (NSWorkspace.didWakeNotification, false)] {
             powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if !sleeping { OPDAudioIdleService.requestRelease() }
                 MainActor.assumeIsolated {
                     self?.telemetry.penAssist.systemSleepChanged(sleeping)
                     self?.telemetry.audioOutput.polling.systemSleeping = sleeping
@@ -824,6 +825,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            OPDAudioIdleService.requestRelease()
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionBecameActive()
                 if self?.focusMonitor?.isSessionScreenLocked() == false {
@@ -858,6 +860,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { _ in
+            OPDAudioIdleService.requestRelease()
             OPDUnlockDaemonClient.noteDisplayDidWake()
         }
         // Start checking at Ctrl+Cmd+Q. The system lock still needs to be confirmed.
@@ -934,6 +937,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
+        // A release hint is safe even when the console handoff is incomplete.
+        OPDAudioIdleService.requestRelease()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.lockKeyboard?.reconcile()
@@ -960,6 +965,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
         penRefresh?.stop()
         DistributedNotificationCenter.default().removeObserver(self)

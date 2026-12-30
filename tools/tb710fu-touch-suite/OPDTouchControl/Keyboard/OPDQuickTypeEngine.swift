@@ -306,7 +306,7 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
         }
     }
 
-    func playAsync(_ style: OPDKeySoundEngine.ClickStyle) {
+    func playAsync(_ style: OPDKeySoundEngine.ClickStyle, beforeOpening: (@Sendable () -> Void)? = nil) {
         stateLock.lock()
         let active = desiredActive
         let ticket = generation
@@ -317,7 +317,7 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
             if !isStarted {
                 let now = CFAbsoluteTimeGetCurrent()
                 if now < nextRetryMonotonic { return }
-                ensureStartedOnQueue(ticket)
+                ensureStartedOnQueue(ticket, beforeOpening: beforeOpening)
             }
             guard isStarted, isDesiredActive(ticket), let player else { return }
             scheduleIdleStopOnQueue()
@@ -369,13 +369,15 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
         bufSpace  = synthClick(format: fmt, freqHz: 1240.0, durMs: 8.0, gain: 0.45)
     }
 
-    private func ensureStartedOnQueue(_ ticket: UInt64) {
+    private func ensureStartedOnQueue(_ ticket: UInt64, beforeOpening: (@Sendable () -> Void)?) {
         guard !isStarted, isDesiredActive(ticket) else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if now < nextRetryMonotonic { return }
         ensureBuffersPreparedOnQueue()
         guard claimOutput(ticket) else { return }
         defer { if !isStarted { releaseOutput() } }
+        // Notify only for a real cold start, never for PCM warm-up or each key.
+        beforeOpening?()
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
         eng.attach(node)
@@ -460,6 +462,7 @@ final class OPDKeySoundEngine {
         }
     }
 
+    var beforeOpening: (@Sendable () -> Void)?
     private let core = OPDKeySoundAudioCore()
     private var isVisibleRequested: Bool = false
     private var inputSuspended = false
@@ -499,6 +502,6 @@ final class OPDKeySoundEngine {
 
     func play(_ style: ClickStyle) {
         guard enabled else { return }
-        core.playAsync(style)
+        core.playAsync(style, beforeOpening: beforeOpening)
     }
 }
