@@ -40,7 +40,7 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = 500000
         source += part("Tb710fuBacklightPm.cpp", "static uint64_t gBlDarkStart",
                        'extern "C" bool tb710fu_backlight_power(bool on)')
         source += part("Tb710fuInputProbe.cpp", 'extern "C" int tb710fu_no_sleep_get(void)\n{',
-                       'extern "C" uint32_t tb710fu_pen_activity(void)')
+                       'extern "C" bool tb710fu_touch_has_fw(void)')
         source += r"""
 int main() {
     char text[448];
