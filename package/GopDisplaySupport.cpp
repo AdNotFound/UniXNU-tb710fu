@@ -2497,11 +2497,18 @@ static unsigned dsiSendShortDcsRetry(uint8_t cmd)
     return rc;
 }
 
+extern "C" bool tb710fu_touch_has_fw(void) __attribute__((weak_import));
+
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
+    if (tb710fu_touch_has_fw && !tb710fu_touch_has_fw()) {
+        snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport), "sus skip-no-touch-fw");
+        IOLockUnlock(lock);
+        return;
+    }
     if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) == 0u) {
         gPanelPower.sleeping = gPanelPower.pendingOn = true;
         tb710fu_vblank_switch_quiet(true);

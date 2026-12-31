@@ -1749,6 +1749,7 @@ void gpuInterruptHandler(void *cookie)
 
 static volatile uint32_t gGpuResetting = 0u;
 static volatile uint32_t gGpuSleeping = 0u;
+static volatile uint32_t gGpuSleepAck = 0u;
 
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
@@ -1873,6 +1874,7 @@ void dcvsWorker(void *, wait_result_t)
             if (level > 1u && hfiHealthy() && sendDcvsVote(1u)) {
                 level = 1u;
             }
+            __atomic_store_n(&gGpuSleepAck, 1u, __ATOMIC_RELEASE);
             idleSleepMs = 2000u;
             prevTime = mach_absolute_time();
             continue;
@@ -2473,12 +2475,18 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
 
 extern "C" void tb710fu_a750_sleep_prepare(void)
 {
+    __atomic_store_n(&gGpuSleepAck, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuSleeping, 1u, __ATOMIC_RELEASE);
     tb710fu_interaction_started(mach_absolute_time());
+    for (unsigned waited = 0u; waited < 20u; ++waited) {
+        if (__atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) != 0u) break;
+        IOSleep(2);
+    }
 }
 
 extern "C" void tb710fu_a750_sleep_resume(void)
 {
     __atomic_store_n(&gGpuSleeping, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuSleepAck, 0u, __ATOMIC_RELEASE);
     tb710fu_interaction_started(mach_absolute_time());
 }

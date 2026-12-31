@@ -119,13 +119,14 @@ static int cdc_keep_in_sleep_sysctl SYSCTL_HANDLER_ARGS
     int val = tb710fu_cdc_keep_in_sleep_get();
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
-    tb710fu_cdc_keep_in_sleep_set(val != 0);
+    if (val < 0 || val > 2) return EINVAL;
+    tb710fu_cdc_keep_in_sleep_set(val);
     return 0;
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cdc_keep_in_sleep,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cdc_keep_in_sleep_sysctl, "I", "Keep USB CDC COM5 active across sleep (0=suspend, 1=keep)");
+    NULL, 0, cdc_keep_in_sleep_sysctl, "I", "USB CDC across sleep: 0=suspend, 1=keep, 2=auto (keep only when USB host connected)");
 
 static int sleep_drain_sysctl SYSCTL_HANDLER_ARGS
 {
