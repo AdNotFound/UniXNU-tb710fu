@@ -30,7 +30,8 @@ class ChannelInfo(unittest.TestCase):
 #include <cstdlib>
 #include <cerrno>
 #define _Static_assert static_assert
-using user_addr_t = uint8_t *;
+#define user_addr_t tb_test_user_addr_t
+using tb_test_user_addr_t = uint8_t *;
 static int copyout(const void *src, user_addr_t dst, size_t n) { memcpy(dst, src, n); return 0; }
 static void *IOMallocData(size_t n) { return malloc(n); }
 static void IOFreeData(void *p, size_t) { free(p); }

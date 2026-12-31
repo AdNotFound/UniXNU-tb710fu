@@ -128,6 +128,22 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_cdc_keep_in_sleep,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, cdc_keep_in_sleep_sysctl, "I", "USB CDC across sleep: 0=suspend, 1=keep, 2=auto (keep only when USB host connected)");
 
+static int standby_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[448];
+    const size_t length = tb710fu_standby_status(status, sizeof(status));
+    if (!length) return EAGAIN;
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_standby_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, standby_status_sysctl, "A", "TB710FU backlight uptime and standby transitions");
+
 static int sleep_drain_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

@@ -487,15 +487,23 @@ int hfiCoreWrite32(uint32_t reg, uint32_t value)
            io.barrier(io.cookie);
 }
 
-bool hfiHealthy()
+// Interpret ACK and CM3 fault bits from one read. A second read could
+// accept an ACK that arrived together with an unchecked fatal interrupt.
+bool hfiHealthy(uint32_t &cm3)
 {
-    uint32_t reset = 0, ready = 0, ao = 0, cm3 = 0;
+    uint32_t reset = 0, ready = 0, ao = 0;
     return !__atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gSmmuGmuFault, __ATOMIC_ACQUIRE) &&
            !hfiCoreRead32(REG_GMU_CM3_SYSRESET, reset) && reset == 0 &&
            !hfiCoreRead32(REG_GMU_HFI_CTRL_STATUS, ready) && (ready & 1u) &&
            !hfiCoreRead32(REG_GMU_AO_HOST_INTERRUPT_STATUS, ao) && !(ao & SHENG_GMU_AO_FATAL_MASK) &&
            !hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, cm3) && !(cm3 & SHENG_GMU_CM3_FATAL_MASK);
+}
+
+bool hfiHealthy()
+{
+    uint32_t cm3 = 0;
+    return hfiHealthy(cm3);
 }
 
 const NativeAdrenoRingClock kRingClock{
@@ -904,8 +912,7 @@ AdrenoHfiStatus hfiExchange(unsigned id, const uint32_t *data, size_t words,
     size_t replyWords = 0;
     for (unsigned poll = 0; poll < 1005 && mach_absolute_time() < deadline; ++poll) {
         uint32_t intr = 0;
-        if (!hfiHealthy() || hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr))
-            return AdrenoHfiWaitError;
+        if (!hfiHealthy(intr)) return AdrenoHfiWaitError;
         if (intr & 1u) {
             if (hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR, 1u)) return AdrenoHfiWaitError;
             st = AdrenoHfiPoll(&gGmuDevice.hfi, reply, 16, &replyWords, &error);
@@ -1108,7 +1115,7 @@ IOReturn stageGxPowerUp()
         return kIOReturnIOError;
     }
     uint32_t intr = 0;
-    if (hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr) || (intr & kOobAck) ||
+    if (hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr) || (intr & (kOobAck | SHENG_GMU_CM3_FATAL_MASK)) ||
         hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET, kOobSet)) {
         cc->release();
         return kIOReturnIOError;
@@ -1118,7 +1125,7 @@ IOReturn stageGxPowerUp()
     uint64_t deadline = 0;
     clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
     for (unsigned poll = 0; poll < 200 && mach_absolute_time() < deadline; ++poll) {
-        if (!hfiHealthy() || hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr)) {
+        if (!hfiHealthy(intr)) {
             kr = kIOReturnIOError;
             break;
         }
