@@ -63,7 +63,7 @@ void wr32Relaxed(uintptr_t addr, unsigned reg, unsigned value) {
     ++writes;
     slot = value;
 }
-""" + section("void perfctlCsw(", "void registerPerfControl()")
+""" + section("unsigned levelForKHz(", "void setDomainLevel(") + section("void perfctlCsw(", "void registerPerfControl()")
     return preamble + r"""
 int main() {
     // Deliberately avoid the fallback logical X4 ID. Use different indices
@@ -79,6 +79,8 @@ int main() {
         l.index[i] = i + 3;
         l.khz[i] = 480000 + i * 100000;
     }
+    int mode = TbPower::Performance;
+    gPerfModeCached = static_cast<uint32_t>(mode);
 """ + init + r"""
     constexpr uint64_t now = 100000;
     auto dispatch = [&](int cls, unsigned expected, unsigned start = 0) {
@@ -102,9 +104,9 @@ int main() {
     dispatch(user, 7);
     dispatch(user, 9, 9);
     dispatch(PERFCONTROL_CLASS_NONUI, 0);
-    gCurBusyPm[d] = 249;
+    gCurBusyPm[d] = 349;
     dispatch(user, 7);
-    gCurBusyPm[d] = 250;
+    gCurBusyPm[d] = 350;
     dispatch(user, 15);
     dispatch(PERFCONTROL_CLASS_NONUI, 15);
     for (int cls : {PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY})
@@ -113,11 +115,24 @@ int main() {
     gFramingCached = 1;
     dispatch(user, 15);
     gFramingCached = 0;
+    gTouchActiveCached = 1;
     gWiActiveEnd = now + 1;
     dispatch(user, 15);
     dispatch(PERFCONTROL_CLASS_UI, 17);
+    gTouchActiveCached = 0;
     gWiActiveEnd = now;
     dispatch(user, 7);
+    // Balanced mode keeps passive framing at idle knee and uses low-voltage tiers.
+    mode = TbPower::Balanced;
+    gPerfModeCached = static_cast<uint32_t>(mode);
+    setPerfLevelsForMode(d, mode);
+    gFramingCached = 1;
+    dispatch(user, gPerfIdleKnee[d]);
+    gTouchActiveCached = 1;
+    dispatch(user, gPerfInLevel[d]);
+    dispatch(PERFCONTROL_CLASS_UI, gPerfUiLevel[d]);
+    gTouchActiveCached = 0;
+    gFramingCached = 0;
     gPerfCapLevel[d] = 3;
     dispatch(user, 3);
     gScreenOffCached = 1;
